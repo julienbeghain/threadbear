@@ -8,7 +8,6 @@ import java.util.Locale
 
 /** The inbox's headings, top to bottom, as on the Mac sidebar. */
 enum class PhoneSection(val title: String, val view: ThreadsView?) {
-    COORDINATORS("Coordinators", null),
     STARRED("Starred", null),
     INBOX("Inbox", null),
     RUNNING("Running", null),
@@ -58,7 +57,6 @@ data class InboxSections(
     val inbox: List<PhoneThread> = emptyList(),
     val running: List<PhoneThread> = emptyList(),
     val scheduled: List<PhoneThread> = emptyList(),
-    val coordinators: List<PhoneThread> = emptyList(),
 ) {
     /**
      * The badge: threads waiting on an answer or wanting him. A starred one
@@ -67,22 +65,20 @@ data class InboxSections(
      */
     val needsYouCount: Int
         get() {
-            val awake = (coordinators + starred).filter { it.waitState != null || (it.snoozedUntil == null && it.snoozedUntilRestart != true) }
+            val awake = starred.filter { it.waitState != null || (it.snoozedUntil == null && it.snoozedUntilRestart != true) }
             return (awake + inbox).count { InboxUrgency.counts(urgency(it)) }
         }
 
-    val isEmpty get() = coordinators.isEmpty() && starred.isEmpty() && inbox.isEmpty() && running.isEmpty() && scheduled.isEmpty()
+    val isEmpty get() = starred.isEmpty() && inbox.isEmpty() && running.isEmpty() && scheduled.isEmpty()
 
     companion object {
         fun build(threads: Iterable<PhoneThread>, now: Instant, wakes: Map<String, ScheduleWake> = emptyMap()): InboxSections {
-            val coordinators = mutableListOf<PhoneThread>()
             val starred = mutableListOf<PhoneThread>()
             val inbox = mutableListOf<PhoneThread>()
             val running = mutableListOf<PhoneThread>()
             val scheduled = mutableListOf<PhoneThread>()
             for (t in threads) {
                 when (placement(t, now, wakes)) {
-                    PhoneSection.COORDINATORS -> coordinators += t
                     PhoneSection.STARRED -> starred += t
                     PhoneSection.INBOX -> inbox += t
                     PhoneSection.RUNNING -> running += t
@@ -90,18 +86,17 @@ data class InboxSections(
                     PhoneSection.ARCHIVED, null -> {}
                 }
             }
-            coordinators.sortWith(compareBy<PhoneThread> { it.coordinatorProjectId }.thenBy { it.threadId })
             starred.sortWith(compareBy<PhoneThread> { it.starredAt ?: Instant.MAX }.thenBy { it.threadId })
             inbox.sortWith(compareBy<PhoneThread> { urgency(it) }.then(NEWEST_FIRST))
             running.sortWith(NEWEST_FIRST)
             scheduled.sortWith(compareBy<PhoneThread> { wakes[it.threadId]?.nextRunAt ?: Instant.MAX }.then(NEWEST_FIRST))
-            return InboxSections(starred, inbox, running, scheduled, coordinators)
+            return InboxSections(starred, inbox, running, scheduled)
         }
 
         /** The Hibernating heading: scheduled and snoozed together, soonest to wake first. */
         fun hibernating(scheduled: List<PhoneThread>, snoozed: List<PhoneThread>, wakes: Map<String, ScheduleWake>): List<PhoneThread> {
             val seen = HashSet<String>()
-            val all = (scheduled + snoozed).filter { it.coordinatorProjectId.isNullOrBlank() && seen.add(it.threadId) }
+            val all = (scheduled + snoozed).filter { seen.add(it.threadId) }
             val wakesAt = { t: PhoneThread -> t.snoozedUntil ?: wakes[t.threadId]?.nextRunAt ?: Instant.MAX }
             return all.sortedWith(compareBy(wakesAt).then(NEWEST_FIRST))
         }
@@ -129,7 +124,6 @@ data class InboxSections(
          */
         fun placement(t: PhoneThread, now: Instant, wakes: Map<String, ScheduleWake>): PhoneSection? {
             if (t.archivedAt != null || t.waitState == WaitState.ARCHIVED) return null
-            if (!t.coordinatorProjectId.isNullOrBlank()) return PhoneSection.COORDINATORS
             val state = t.waitState ?: return legacyPlacement(t, now, wakes)
             return when (val section = state.section(t.starredAt != null)) {
                 PhoneSection.ARCHIVED -> null
@@ -146,6 +140,10 @@ data class InboxSections(
         private fun legacyPlacement(t: PhoneThread, now: Instant, wakes: Map<String, ScheduleWake>): PhoneSection? = when {
             t.archivedAt != null -> null
             t.starredAt != null -> PhoneSection.STARRED
+            else -> legacyUnpinnedPlacement(t, now, wakes)
+        }
+
+        private fun legacyUnpinnedPlacement(t: PhoneThread, now: Instant, wakes: Map<String, ScheduleWake>): PhoneSection? = when {
             isSnoozed(t, now) -> null
             t.reviewWaiting || needsAnswer(t) || t.waitingOnMike || (t.needsYou && t.working == null) -> PhoneSection.INBOX
             t.isBusy || t.working != null -> PhoneSection.RUNNING
@@ -162,9 +160,14 @@ data class InboxSections(
             broken = t.status == ThreadStatus.ERROR || t.status == ThreadStatus.STOPPED,
         )
 
-        /** Stuck on a card only Mike can answer: the runner's card state, or before it the card or status. */
+        /**
+         * Stuck on a card only Mike can answer: the card or status, or the
+         * runner's card state. A card left open while it hibernates is still
+         * one (wait-states.json), so opening it doesn't mark it read
+         * (Inbox.swift's shouldMarkSeen).
+         */
         fun needsAnswer(t: PhoneThread) =
-            t.waitState?.let { it == WaitState.CARD } ?: (t.pendingApproval != null || t.status == ThreadStatus.WAITING)
+            t.pendingApproval != null || t.status == ThreadStatus.WAITING || t.waitState == WaitState.CARD
 
         /**
          * Whether opening or viewing this thread has unread or attention state

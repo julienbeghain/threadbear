@@ -1,11 +1,12 @@
 // Git reads for setup/deployment use the same hostile-repository boundary
 // as the runner. Node 24 strips these modules' types; no packages are needed.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { untrustedGitRunSync, untrustedGitEnv, gitProgram, verifyGitObjectsSync } from '../src/safe-git.ts';
+import { untrustedGitRunSync, untrustedGitEnv, gitProgram, verifyGitObjectsSync, movesMainByHand, NOT_ON_MAIN } from '../src/safe-git.ts';
 
 // GIT_CONFIG_GLOBAL is the literal /dev/null, which git maps to its own empty
 // file on every system: Git for Windows can't open Node's os.devNull
@@ -26,6 +27,73 @@ export function git(cwd, args, opts = {}) {
   const r = gitResult(cwd, args, { ...opts, bytes: opts.encoding === 'buffer' });
   if (!r.ok) throw new Error(`git ${args.join(' ')} failed: ${r.stderr.trim()}`);
   return opts.encoding === 'buffer' ? r.bytes : r.stdout.trim();
+}
+
+// In an agent's shell, a checkout on main isn't one to merge or replay into
+// by hand (safe-git.ts, movesMainByHand): scripts/merge-prepared.mjs asks
+// before it starts. A fork whose main moves by hand has said so in its
+// config, as for the hooks.
+export function refuseOnMain(cwd) {
+  if (!movesMainByHand()) return;
+  const flag = (key) => gitResult(cwd, ['config', '--type=bool', '--get', key]).stdout.trim() === 'true';
+  const head = gitResult(cwd, ['symbolic-ref', '-q', 'HEAD']).stdout.trim();
+  // Capitals count where the disk doesn't tell them apart, as for the hooks.
+  if (head !== 'refs/heads/main' && !(/^refs\/heads\/main$/i.test(head) && flag('core.ignorecase'))) return;
+  if (flag('threadbear.pushMainByHand')) return;
+  throw new Error(NOT_ON_MAIN);
+}
+
+// Run as a command in an agent's shell, any git at all goes through here
+// with no hooks, a move of main among it. So there it runs with this
+// checkout's own scripts/git-hooks as its hooks and nothing else's: the
+// three that refuse a hand push or move of main, from the same tree as this
+// file, never the target's .git/hooks. Anywhere else (a person's terminal,
+// setup, the runner) it runs none, as before.
+//
+// Only on the repo this file is in: pointed at another project, it is
+// plain hook-free git as before, and that project's main is its own
+// business. And from a copy made before the command, in a folder of its
+// own: a merge writes the incoming files before git asks the hook, so one
+// that deletes or replaces scripts/git-hooks/reference-transaction would
+// have chosen the hook it was asked by (both Codex's review, 10 Dec 2026).
+// `done` takes the copy away.
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const OWN_HOOKS = path.resolve(HERE, '..', '..', 'scripts', 'git-hooks');
+const HOOK_NAMES = ['pre-push', 'reference-transaction', 'pre-rebase'];
+
+// The shared .git of the checkout a folder is in, read from the files
+// themselves (a worktree's .git is a file naming its own, which names the
+// shared one), or nothing: no git runs to find out whose hooks git gets.
+function commonGitDir(start) {
+  try {
+    for (let dir = fs.realpathSync(start); ; dir = path.dirname(dir)) {
+      const dot = path.join(dir, '.git');
+      const st = fs.statSync(dot, { throwIfNoEntry: false });
+      if (st?.isDirectory()) return fs.realpathSync(dot);
+      if (st?.isFile()) {
+        const named = /^gitdir: (.+)$/m.exec(fs.readFileSync(dot, 'utf8'))?.[1]?.trim();
+        if (!named) return undefined;
+        const own = path.resolve(dir, named);
+        const shared = fs.existsSync(path.join(own, 'commondir')) ? path.resolve(own, fs.readFileSync(path.join(own, 'commondir'), 'utf8').trim()) : own;
+        return fs.realpathSync(shared);
+      }
+      if (path.dirname(dir) === dir) return undefined;
+    }
+  } catch { return undefined; }
+}
+
+export function byHandArgs(cwd, args) {
+  const plain = { args, done: () => {} };
+  if (!movesMainByHand() || !fs.existsSync(path.join(OWN_HOOKS, 'reference-transaction'))) return plain;
+  const own = commonGitDir(HERE);
+  if (!own || own !== commonGitDir(cwd)) return plain;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'threadbear-hooks-'));
+  for (const name of HOOK_NAMES) {
+    if (!fs.existsSync(path.join(OWN_HOOKS, name))) continue;
+    fs.copyFileSync(path.join(OWN_HOOKS, name), path.join(dir, name));
+    fs.chmodSync(path.join(dir, name), 0o755);
+  }
+  return { args: ['-c', `core.hooksPath=${dir}`, ...args], done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
 export function refuseSubstitutes(cwd) {
@@ -71,47 +139,95 @@ function digest(rows) {
 
 // An object pathname is not evidence of its contents: loose objects and
 // packs can have been supplied with the checkout. Verify every traversed
-// object against its own ID before interpreting it.
-function object(root, type, id) {
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)) throw new Error('Invalid object ID in the release.');
-  const data = git(root, ['cat-file', type, id], { encoding: 'buffer' });
-  const got = crypto.createHash(id.length === 40 ? 'sha1' : 'sha256').update(`${type} ${data.length}\0`).update(data).digest('hex');
-  if (got !== id) throw new Error(`The release's ${type} object ${id} does not hash to its ID.`);
-  return data;
+// object against its own ID before interpreting it. Objects are read in
+// batches: one git per object (thousands, each also reading the config)
+// timed out a busy Mac's deploy on 1 Dec 2026.
+const ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const BATCH_OBJECTS = 512, BATCH_BYTES = 16 * 1024 * 1024;
+
+function readObjects(root, type, ids) {
+  if (ids.some((id) => !ID.test(id))) throw new Error('Invalid object ID in the release.');
+  const out = new Map();
+  if (!ids.length) return out;
+  const unique = [...new Set(ids)];
+  const sizes = new Map();
+  for (let at = 0; at < unique.length; at += 4096) {
+    const chunk = unique.slice(at, at + 4096);
+    const lines = git(root, ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], { input: chunk.join('\n') + '\n' }).split('\n');
+    if (lines.length !== chunk.length) throw new Error('Malformed release object sizes.');
+    chunk.forEach((id, i) => {
+      const m = /^([0-9a-f]+) ([a-z]+) (\d+)$/.exec(lines[i]);
+      if (!m || m[1] !== id) throw new Error(`The release's ${type} object ${id} is missing.`);
+      if (m[2] !== type) throw new Error(`The release's object ${id} is a ${m[2]}, not a ${type}.`);
+      sizes.set(id, Number(m[3]));
+    });
+  }
+  let batch = [], bytes = 0;
+  const flush = () => {
+    if (!batch.length) return;
+    const raw = git(root, ['cat-file', '--batch'], { input: batch.join('\n') + '\n', encoding: 'buffer', maxOutputBytes: bytes + batch.length * 200 + 1024 });
+    let pos = 0;
+    for (const id of batch) {
+      const nl = raw.indexOf(10, pos);
+      const m = nl < pos ? null : /^([0-9a-f]+) ([a-z]+) (\d+)$/.exec(raw.subarray(pos, nl).toString('ascii'));
+      if (!m || m[1] !== id || m[2] !== type) throw new Error('Malformed release object batch.');
+      const size = Number(m[3]), end = nl + 1 + size;
+      if (!Number.isSafeInteger(size) || end >= raw.length || raw[end] !== 10) throw new Error('Truncated release object batch.');
+      const data = Buffer.from(raw.subarray(nl + 1, end)); pos = end + 1;
+      const got = crypto.createHash(id.length === 40 ? 'sha1' : 'sha256').update(`${type} ${data.length}\0`).update(data).digest('hex');
+      if (got !== id) throw new Error(`The release's ${type} object ${id} does not hash to its ID.`);
+      out.set(id, data);
+    }
+    if (pos !== raw.length) throw new Error('Extra bytes in release object batch.');
+    batch = []; bytes = 0;
+  };
+  for (const id of unique) {
+    const size = sizes.get(id);
+    if (batch.length && (batch.length >= BATCH_OBJECTS || bytes + size > BATCH_BYTES)) flush();
+    batch.push(id); bytes += size;
+  }
+  flush();
+  return out;
 }
 
 function sourceEntries(root, prefix, commit, releasePaths) {
   refuseSubstitutes(root);
-  const data = object(root, 'commit', commit);
+  const data = readObjects(root, 'commit', [commit]).get(commit);
   const tree = /^tree ([0-9a-f]+)\n/.exec(data.toString('utf8'))?.[1];
   if (!tree) throw new Error('The release commit has no tree.');
   const wanted = releasePaths.map((p) => prefix + p);
-  const rows = [];
-  const walk = (id, at) => {
-    const raw = object(root, 'tree', id);
-    let pos = 0;
-    while (pos < raw.length) {
-      const space = raw.indexOf(32, pos), nul = raw.indexOf(0, space + 1);
-      const end = nul + 1 + id.length / 2;
-      if (space < pos || nul < space || end > raw.length) throw new Error('Malformed release tree.');
-      const mode = raw.subarray(pos, space).toString();
-      const name = new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(space + 1, nul));
-      if (!name || name === '.' || name === '..' || /[\/\\]/.test(name)) throw new Error('Unsafe release path.');
-      const child = raw.subarray(nul + 1, end).toString('hex'); pos = end;
-      const full = at + name;
-      const directory = mode === '40000' || mode === '040000';
-      if (!wanted.some((w) => full === w || full.startsWith(w + '/') || (directory && w.startsWith(full + '/')))) continue;
-      if (directory) walk(child, full + '/');
-      else {
-        if (!['100644', '100755', '120000'].includes(mode)) throw new Error(`Unsupported release entry: ${full}`);
-        const rel = full.slice(prefix.length);
-        if (!full.startsWith(prefix) || !rel) throw new Error('Unsafe release prefix.');
-        rows.push([rel, mode, object(root, 'blob', child)]);
+  const files = [];
+  let level = [[tree, '']];
+  while (level.length) {
+    const trees = readObjects(root, 'tree', level.map(([id]) => id));
+    const next = [];
+    for (const [id, at] of level) {
+      const raw = trees.get(id);
+      let pos = 0;
+      while (pos < raw.length) {
+        const space = raw.indexOf(32, pos), nul = raw.indexOf(0, space + 1);
+        const end = nul + 1 + id.length / 2;
+        if (space < pos || nul < space || end > raw.length) throw new Error('Malformed release tree.');
+        const mode = raw.subarray(pos, space).toString();
+        const name = new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(space + 1, nul));
+        if (!name || name === '.' || name === '..' || /[\/\\]/.test(name)) throw new Error('Unsafe release path.');
+        const child = raw.subarray(nul + 1, end).toString('hex'); pos = end;
+        const full = at + name;
+        const directory = mode === '40000' || mode === '040000';
+        if (!wanted.some((w) => full === w || full.startsWith(w + '/') || (directory && w.startsWith(full + '/')))) continue;
+        if (directory) next.push([child, full + '/']);
+        else {
+          if (!['100644', '100755', '120000'].includes(mode)) throw new Error(`Unsupported release entry: ${full}`);
+          const rel = full.slice(prefix.length);
+          if (!full.startsWith(prefix) || !rel) throw new Error('Unsafe release prefix.');
+          files.push([rel, mode, child]);
+        }
       }
     }
-  };
-  walk(tree, '');
-  return rows;
+    level = next;
+  }
+  const blobs = readObjects(root, 'blob', files.map(([, , id]) => id));
+  return files.map(([rel, mode, id]) => [rel, mode, blobs.get(id)]);
 }
 
 // Validate the entire path namespace before writing. Case aliases, device
@@ -218,7 +334,9 @@ export function releaseMatches(runner, release, commit) {
 // Exits 1 only when the file list can't be read.
 export function checkLists(root, changedOut, filesOut) {
   const names = new Set();
-  const base = gitResult(root, ['merge-base', 'HEAD', 'main']);
+  // The branch, by its full name: a tag called main comes first for a bare
+  // `main`, and one on HEAD made every committed change read as unchanged.
+  const base = gitResult(root, ['merge-base', 'HEAD', 'refs/heads/main']);
   if (base.ok) {
     const d = gitResult(root, ['diff', '--name-only', base.stdout.trim()]);
     if (d.ok) for (const n of d.stdout.split('\n')) if (n) names.add(n);
@@ -240,6 +358,8 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   if (process.argv[2] === '--copy-launcher') { try { copyVerifiedLauncher(process.argv[3], process.argv[4]); process.exit(0); } catch (e) { console.error(e.message); process.exit(1); } }
   if (process.argv[2] === '--check-lists') process.exit(checkLists(process.argv[3], process.argv[4], process.argv[5]) ? 0 : 1);
   if (process.argv[2] === '--matches-release') process.exit(releaseMatches(process.argv[3], process.argv[4], process.argv[5]) ? 0 : 1);
-  const r = gitResult(process.argv[2], process.argv.slice(3), { bytes: true });
+  const hand = byHandArgs(process.argv[2], process.argv.slice(3));
+  let r;
+  try { r = gitResult(process.argv[2], hand.args, { bytes: true }); } finally { hand.done(); }
   process.stdout.write(r.bytes ?? r.stdout); process.stderr.write(r.stderr); process.exitCode = r.code < 0 ? 1 : r.code;
 }

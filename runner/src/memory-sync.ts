@@ -24,14 +24,14 @@ import type { Logger } from './log.ts';
 // The same rule as convex/memorySync.ts MEMORY_PATH (memory-sync.test.ts
 // holds them to each other). Releases carry runner/ alone, so it's a copy.
 export const MEMORY_PATH = /^(?:global\/CLAUDE\.md|memory\/~(?:-[A-Za-z0-9-]*)?\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|vault\/(?:global\/(?:RULES|MEMORY)\.md|global\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/(?:GOALS|STATE|NOTES|CREW|COORDINATOR|MEMORY)\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|repos\/~(?:-[A-Za-z0-9-]*)?\/(?:MEMORY\.md|topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)))$/;
-export const MAX_MEMORY_PATH = 240;
+const MAX_MEMORY_PATH = 240;
 export const MAX_MEMORY_FILE = 128 * 1024;
 // One call's files, by count and by bytes of text (the backend refuses more,
 // convex/memorySync.ts MAX_MEMORY_BATCH and MAX_BATCH_BYTES).
-export const MEMORY_BATCH = 50;
-export const MEMORY_BATCH_BYTES = 1024 * 1024;
+const MEMORY_BATCH = 50;
+const MEMORY_BATCH_BYTES = 1024 * 1024;
 export const GLOBAL_PATH = 'global/CLAUDE.md';
-export const MEMORY_TICK_MS = 60_000;
+const MEMORY_TICK_MS = 60_000;
 export const MEMORY_API_VERSION = 84;
 // API 117: backend accepts `vault/...` paths for the unified Memory Vault.
 export const VAULT_SYNC_API_VERSION = 117;
@@ -58,13 +58,17 @@ export type MemoryBackend = {
   take(taken: { id: string; hash: string }[]): Promise<void>;
 };
 
-export type MemoryVaultSync = {
+type MemoryVaultSync = {
   on: () => boolean;
   dir: string;
   scan: () => Map<string, string>;
   scanLocal?: () => Map<string, string>;
   isVerified?: (vaultPrefixedPath: string) => boolean;
   apply: (vaultPrefixedPath: string, text: string | undefined) => boolean;
+  // The main Mac: whether a file no longer scanned was removed through the
+  // vault. Only that goes to other runners as gone, never one that's just
+  // unreadable or deleted outside it for now.
+  removed?: (vaultPrefixedPath: string) => boolean;
 };
 
 export type MemorySyncDeps = {
@@ -75,6 +79,9 @@ export type MemorySyncDeps = {
   on: () => boolean;
   // Unified Memory Vault (memory-vault.ts, memoryVault experiment).
   vault?: MemoryVaultSync;
+  // The main Mac's global CLAUDE.md as it goes up while the vault writes that
+  // file (vault-rules.ts), undefined for the file as it is.
+  globalText?: () => string | undefined;
   // HMAC signer keyed by the runner's startup token: authenticates pulled
   // vault cache entries so a forged memory-sync.json + memory-cache/ on a
   // follower can never be signed into live vault rules.
@@ -89,6 +96,20 @@ export type MemorySyncDeps = {
   setTimer?: (run: () => void, ms: number) => { unref?: () => void };
 };
 
+// The main Mac's mark for a path put up with no answer yet. Never a hash (64
+// hex), so it never matches a file and is never sent as one; a runner that
+// turns into a receiver drops it like any entry its cache doesn't hold.
+const SENT = 'sent';
+
+// Turned down by the backend (convex/memorySync.ts badMemoryFile, a runner
+// key's caps): the mutation threw, so nothing of it was written, unlike an
+// outage or a lost answer (sync.ts refusedForGood).
+function turnedDown(e: unknown): boolean {
+  const kind = (e as { data?: { kind?: unknown } } | null)?.data?.kind;
+  if (kind === 'badArgs' || kind === 'tooMany' || kind === 'forbidden') return true;
+  return /"kind"\s*:\s*"(badArgs|tooMany|forbidden)"/.test(String((e as Error | null)?.message ?? ''));
+}
+
 // What this runner last synced, so it can tell its own writes from edits.
 type Manifest = {
   // Receivers: the newest seq taken into memory-cache/.
@@ -96,8 +117,9 @@ type Manifest = {
   // Receivers: set once a follower has pulled from seq 0 with vaultSync enabled,
   // so upgrading an existing sharedMemory follower backfills earlier vault rows.
   vaultPulled?: boolean;
-  // Main Mac: each path's hash as last put up. Others: as the main Mac has it
-  // now, which is what memory-cache/ holds.
+  // Main Mac: each path's hash as last put up, or SENT while a put of it is
+  // unanswered. Others: as the main Mac has it now, which is what
+  // memory-cache/ holds.
   files: Record<string, string>;
   // Receivers: HMAC over `(path, hash)` for entries pulled from Convex, so a
   // local edit to memory-sync.json + memory-cache/ cannot forge vault rules.
@@ -119,7 +141,7 @@ export function memoryPathOk(p: string): boolean {
   return typeof p === 'string' && p.length <= MAX_MEMORY_PATH && MEMORY_PATH.test(p) && !p.includes('..');
 }
 
-export function sha256(text: string): string {
+function sha256(text: string): string {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
@@ -244,7 +266,7 @@ function memoryFiles(home: string, claudeDirs: string[]): Map<string, string[]> 
 // one (else the first login's that has one). Where two logins hold the same
 // memory path in different folders (logins not linked to one memory), the
 // newer file wins.
-export function scanLocal(home: string, claudeDirs: string[]): Map<string, string> {
+function scanLocal(home: string, claudeDirs: string[]): Map<string, string> {
   const dirs = claudeDirsOf(home, claudeDirs);
   const out = new Map<string, string>();
   for (const d of dirs) {
@@ -272,7 +294,7 @@ export function scanLocal(home: string, claudeDirs: string[]): Map<string, strin
 
 // Where a path goes on this runner: one file per distinct real place, across
 // every login (and Codex's AGENTS.md for the global one, where Codex is).
-export function targetsOf(p: string, home: string, claudeDirs: string[], codexDirs: string[]): string[] {
+function targetsOf(p: string, home: string, claudeDirs: string[], codexDirs: string[]): string[] {
   if (!memoryPathOk(p)) return [];
   const claude = claudeDirsOf(home, claudeDirs);
   let files: string[];
@@ -338,6 +360,7 @@ export class MemorySync {
   private running = false;
   private timer?: { unref?: () => void };
   private stopped = false;
+  private chained = false;
   private fullSaid = false;
 
   constructor(deps: MemorySyncDeps) {
@@ -359,10 +382,13 @@ export class MemorySync {
   }
 
   // From sync's heartbeat once the backend has API 84, again and again: the
-  // first call starts the minute timer.
+  // first call starts the minute timer. Only the first: during a pass there's
+  // no timer, and starting another then made a second chain of passes, one
+  // more each time a heartbeat landed in one.
   attach(backend: MemoryBackend): void {
     this.backend = backend;
-    if (this.timer || this.stopped) return;
+    if (this.chained || this.stopped) return;
+    this.chained = true;
     this.schedule(1000);
   }
 
@@ -435,6 +461,9 @@ export class MemorySync {
 
   private async putUp(): Promise<void> {
     const local = this.deps.on() ? scanLocal(this.deps.home, this.deps.claudeDirs()) : new Map<string, string>();
+    // Never an edit to the file not yet approved: what the vault writes there.
+    const global = this.deps.on() ? this.deps.globalText?.() : undefined;
+    if (global !== undefined) local.set(GLOBAL_PATH, global);
     const vaultActive = Boolean(this.deps.vault?.on() && this.backend?.vaultSync);
     if (vaultActive) {
       for (const [p, text] of this.deps.vault!.scan()) {
@@ -450,11 +479,34 @@ export class MemorySync {
     for (const p of Object.keys(this.manifest.files)) {
       // Only mark gone for a namespace we actually scanned this pass.
       if (p.startsWith('vault/') && !vaultActive) continue;
+      if (p.startsWith('vault/') && !local.has(p) && this.deps.vault?.removed && !this.deps.vault.removed(p)) continue;
       if (!p.startsWith('vault/') && !this.deps.on()) continue;
       if (!local.has(p)) changes.push({ path: p, hash: sha256(''), gone: true });
     }
     for (const batch of batches(changes)) {
-      await this.backend!.put(batch);
+      // Saved before it goes: a put can commit with its answer lost, timed
+      // out or dropped by stop(). Left SENT, the path goes again next pass
+      // (this one, or the next runner's), even if the file has gone back to
+      // the hash last recorded meanwhile, so the backend never keeps a
+      // version the main Mac no longer has (spec/memory-sync.qnt put_fixed).
+      const before = new Map(batch.map((f) => [f.path, this.manifest.files[f.path]]));
+      for (const f of batch) this.manifest.files[f.path] = SENT;
+      this.save();
+      try {
+        await this.backend!.put(batch);
+      } catch (e) {
+        // Turned down, so none of it was written: back as it was. Left
+        // SENT, a path the deployed backend won't take yet would go as
+        // gone once deleted, and be turned down the same way for good.
+        if (turnedDown(e)) {
+          for (const [p, was] of before) {
+            if (was === undefined) delete this.manifest.files[p];
+            else this.manifest.files[p] = was;
+          }
+          this.save();
+        }
+        throw e;
+      }
       this.live();
       for (const f of batch) {
         if (f.gone) delete this.manifest.files[f.path];
@@ -531,10 +583,27 @@ export class MemorySync {
     return actual.length === want.length && crypto.timingSafeEqual(actual, want);
   }
 
+  /**
+   * Another runner, sharedMemory on: the main Mac's global CLAUDE.md as last
+   * synced here (memory-cache/, as the manifest has it). With the vault's
+   * rules, that's the full rules, topics and all (vault-rules.ts), which
+   * briefs carry for a CLI that doesn't load the file itself.
+   */
+  syncedGlobal(): string | undefined {
+    if (!this.deps.on() || this.backend?.owner) return undefined;
+    return this.cached(GLOBAL_PATH);
+  }
+
+  // Signed like the vault's: the global file carries the rules (the full rules,
+  // topics and all, with the memory vault on) to every login here.
+  private signedPath(p: string): boolean {
+    return p.startsWith('vault/') || p === GLOBAL_PATH;
+  }
+
   private cached(p: string): string | undefined {
     const hash = this.manifest.files[p];
     if (!hash) return undefined;
-    if (p.startsWith('vault/') && !this.cacheVerified(p, hash)) return undefined;
+    if (this.signedPath(p) && !this.cacheVerified(p, hash)) return undefined;
     const s = look(this.cacheFile(p));
     return s.state === 'text' && s.hash === hash ? s.text : undefined;
   }
@@ -579,7 +648,7 @@ export class MemorySync {
       repullPaths.add(p);
     };
     for (const [p, want] of Object.entries(this.manifest.files)) {
-      if (p.startsWith('vault/') && !this.cacheVerified(p, want)) {
+      if (this.signedPath(p) && !this.cacheVerified(p, want)) {
         this.deps.log.warn('memory sync rejected forged or unsigned vault cache entry; will re-pull from backend', { path: p });
         dropBadCache(p);
         continue;
@@ -658,13 +727,19 @@ export class MemorySync {
         delete this.manifest.adopted[at];
         continue;
       }
+      // One changed here (offered, each version) or adopted keeps its record:
+      // should the main Mac make the path again, the file is still sync's,
+      // changed since it wrote it, not one that was there first and so left
+      // alone for good (spec/memory-sync.qnt, inv_SyncWrittenNeverKept). One
+      // gone from here too has nothing left to protect.
       const seen = look(at);
-      if (seen.state === 'text' && seen.hash !== mine.hash) offer(at, mine.path, seen.text);
-      if (seen.state === 'text' && seen.hash === mine.hash && !this.manifest.adopted[at]) deletes.push({ file: at, path: mine.path, expect: seen.hash });
-      else {
+      if (seen.state === 'missing') {
         delete this.manifest.wrote[at];
         delete this.manifest.adopted[at];
+        continue;
       }
+      if (seen.state === 'text' && seen.hash !== mine.hash) offer(at, mine.path, seen.text);
+      if (seen.state === 'text' && seen.hash === mine.hash && !this.manifest.adopted[at]) deletes.push({ file: at, path: mine.path, expect: seen.hash });
     }
 
     // Anything else here: new memories, new local vault files, and a global file the main Mac doesn't have.
@@ -672,6 +747,9 @@ export class MemorySync {
     if (this.deps.on() && this.manifest.files[GLOBAL_PATH] === undefined) local.set(GLOBAL_PATH, targetsOf(GLOBAL_PATH, home, claude, codex));
     if (vaultSync) {
       for (const p of (vaultSync.scanLocal ? vaultSync.scanLocal() : vaultSync.scan()).keys()) {
+        // A vault path the backend doesn't take (global/rules/ topics) would
+        // fail the whole offer batch: it stays on this runner.
+        if (!memoryPathOk(p)) continue;
         const f = path.join(vaultSync.dir, ...p.slice('vault/'.length).split('/'));
         local.set(p, [f]);
       }
@@ -724,7 +802,11 @@ export class MemorySync {
     }
     for (const d of deletes) {
       const now = look(d.file);
-      if (now.state === 'text' && now.hash === d.expect && real(d.file) === d.file && inside(d.file, roots)) {
+      // Changed here since this pass looked, or unreadable now (mid-write,
+      // or grown past MAX_MEMORY_FILE): not deleted, and still sync's, so it
+      // keeps its record and is offered next pass like any other.
+      if (now.state === 'odd' || (now.state === 'text' && now.hash !== d.expect)) continue;
+      if (now.state === 'text' && real(d.file) === d.file && inside(d.file, roots)) {
         if (d.path.startsWith('vault/') && vaultSync) vaultSync.apply(d.path, undefined);
         else fs.rmSync(d.file, { force: true });
       }

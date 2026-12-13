@@ -1,5 +1,5 @@
 #!/bin/bash
-# Puts the GPUI app's two binaries into a signed .app bundle, with the
+# Puts the desktop app's two binaries into a signed .app bundle, with the
 # build.json that its crash reports and its self-update go by (the Swift
 # app's build-app.sh writes the same file). install-app.sh uses it, so an
 # install by hand and an update come out the same.
@@ -62,8 +62,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleExecutable</key><string>threadbear-gpui</string>
     <key>CFBundleIdentifier</key><string>$bundle_id</string>
-    <key>CFBundleName</key><string>Threadbear GPUI</string>
-    <key>CFBundleDisplayName</key><string>Threadbear GPUI</string>
+    <key>CFBundleName</key><string>Threadbear</string>
+    <key>CFBundleDisplayName</key><string>Threadbear</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$bundle_version</string>
     <key>CFBundleVersion</key><string>$bundle_build</string>
@@ -82,10 +82,10 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# The Swift app's bear, green and half machine (Mike picked it, 12 Nov).
+# The bear, green and half machine (Mike picked it, 12 Nov): the one icon every app, the site and the runner use (shared/icons).
 # Since 23 Nov it has no lettering and no tile or border of its own: the
 # picture fills the whole square and macOS rounds the corners.
-icon="$root/desktop/gpui/icons/threadbear-gpui.png"
+icon="$root/shared/icons/threadbear.png"
 iconset="$(mktemp -d "${TMPDIR:-/tmp}/threadbear-icon-XXXX")/threadbear.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
@@ -158,5 +158,24 @@ if [ -z "$identity" ]; then
   identity="-"
   requirements=(--requirements "=designated => identifier \"$bundle_id\"")
 fi
-codesign --force --timestamp=none --sign "$identity" ${requirements[@]+"${requirements[@]}"} "$bundle" >/dev/null 2>&1
+# The web runtime, if this Mac has it installed: into the bundle, where
+# Chromium's sandbox can reach it, so the app runs it sandboxed and runs
+# agents' live pages (desktop/core/src/web_runtime.rs, put_in_app). Clones on
+# APFS, so no extra disk. The app binary does it, as it knows the build it
+# pins. Its parts are signed first, inside out, so the bundle's own signature
+# takes them in. A public release (CI) has no runtime, and gets none.
+if [ "${THREADBEAR_PUBLIC_RELEASE:-}" != "1" ] && [ "$(uname -s)" = Darwin ]; then
+  THREADBEAR_MAKING_BUNDLE=1 "$bundle/Contents/MacOS/threadbear-gpui" --put-web-runtime-in "$bundle"
+  frameworks="$bundle/Contents/Frameworks"
+  if [ -d "$frameworks" ]; then
+    find "$frameworks" -name '*.dylib' -type f -print0 | while IFS= read -r -d '' lib; do
+      codesign --force --timestamp=none --sign "$identity" "$lib" >/dev/null
+    done
+    for part in "$frameworks"/*.framework "$frameworks"/*.app; do
+      [ -e "$part" ] || continue
+      codesign --force --timestamp=none --sign "$identity" "$part" >/dev/null
+    done
+  fi
+fi
+codesign --force --timestamp=none --sign "$identity" ${requirements[@]+"${requirements[@]}"} "$bundle" >/dev/null
 echo "Made $bundle ($short, signed: $identity)"

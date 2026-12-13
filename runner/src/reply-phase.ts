@@ -72,7 +72,7 @@
 import type { Turn } from './runner.ts';
 import {
   endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze, endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply,
-  endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
+  endTurnRefusedAway, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, withoutAway, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
   summaryFromTool, summaryMarkdown, type Needs,
   askWhenFromTool,
 } from './needs.ts';
@@ -88,7 +88,7 @@ export type ReplyFields = Pick<Turn, ReplyField>;
 type PhaseFlags = Pick<Turn, 'tookEndTurn' | 'ended' | 'replyAfter' | 'cardReopened' | 'replyRewrite' | 'yielding' | 'owedReply' | 'finalTexts'>;
 
 // The agent's latest end_turn call.
-export type Call = {
+type Call = {
   input?: Record<string, unknown>; // endTurn: its arguments, as they stand
   before?: Record<string, unknown>; // endTurnBefore: the ones it replaced, until its result says whether it did
   by?: Turn['endTurnBy']; // the least access the thread had at any call this turn
@@ -96,7 +96,7 @@ export type Call = {
 };
 
 // What the turn has said.
-export type Said = {
+type Said = {
   lastText?: string; // its latest own text, or the summary bullets
   narrationItem?: string; // that text was only a narration block's summary
   summarized?: true; // end_turn's bullets are in the events as its reply
@@ -330,6 +330,10 @@ function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, 
   // it was written without: its arguments are about the turn before that
   // message. A first call refused for anything else stands as the card of a
   // turn that ends with no other.
+  // One refused for putting the thread away while its own work runs stands
+  // without that, and so does the one before it, which the agent was just
+  // told to leave it out of (needs.ts, endTurnRefusedAway).
+  if (endTurnRefusedAway(r)) return ok({ ...s, call: { ...s.call, input: withoutAway(took ? s.call.before : s.call.input) } });
   if (endTurnRefusedRepeat(r) || endTurnRefusedUnread(r) || (!e.ok && took)) return ok({ ...s, call: { ...s.call, input: s.call.before } });
   // A repeat that only adds archive adds only that. Unless a message came
   // between the call and its result, which turned the archive off.

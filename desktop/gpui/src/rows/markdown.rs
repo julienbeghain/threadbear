@@ -83,6 +83,8 @@ pub(crate) fn reading_style(cx: &App) -> TextViewStyle {
         .with_list_item_gap(rems(style::zoomed(6.) / rem))
         .with_table_natural_width(true)
         .with_table_column_min_width(px(120.))
+        .with_table_scrollbar_mode(gpui_kit::base::ScrollbarMode::Always)
+        .with_table_overflow_fade(true)
         .with_heading(move |level| {
             // Sizes and the 6 above / 6 below from MarkdownRenderer (the
             // paragraph before leaves 10 of the 16 above a heading).
@@ -199,8 +201,7 @@ pub(crate) fn pictures(text: &str, local: bool) -> std::borrow::Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `![title](/path/page.html)` in this Mac's own reply, with the livePages
-/// experiment on: a fenced block the live page card draws (live_pages.rs),
+/// `![title](/path/page.html)` in this Mac's own reply: a fenced block the live page card draws (live_pages.rs),
 /// rather than a link. On its own, with a blank line each side, as a card
 /// sits between paragraphs.
 pub(crate) fn live_pages(text: &str) -> std::borrow::Cow<'_, str> {

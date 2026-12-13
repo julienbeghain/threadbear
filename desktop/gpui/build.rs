@@ -4,12 +4,13 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "a build script: a panic stops the build with its message, which is what's wanted"
+    clippy::print_stdout,
+    reason = "a build script: Cargo reads directives from stdout, and a panic stops the build with its message"
 )]
 fn main() {
     println!("cargo:rerun-if-changed=native/media_views.m");
     println!("cargo:rerun-if-changed=native/canvas_webkit.m");
-    println!("cargo:rerun-if-changed=assets/review-canvas.html");
+    println!("cargo:rerun-if-changed=assets/review-pane.html");
     println!("cargo:rerun-if-changed=native/menu_icons.m");
     println!("cargo:rerun-if-changed=native/popup_window.m");
     println!("cargo:rerun-if-changed=native/file_icons.m");
@@ -148,6 +149,7 @@ fn main() {
             "UniformTypeIdentifiers",
             "WebKit",
             "Network",
+            "IOKit",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

@@ -170,6 +170,12 @@ export function mayFinish(c: Caller, cmd: { runnerId: string; threadId?: string 
 export type Access = 'owner' | 'own' | 'shared';
 export const ACCESS: Record<string, Access> = {
   manageArtifact: 'owner',
+  artifactData: 'owner',
+  artifactDataWatch: 'owner',
+  artifactAccessRequests: 'owner',
+  artifactVisibilityOf: 'owner',
+  artifactsList: 'owner',
+  resolveArtifactAccessRequest: 'owner',
   upsertThreads: 'own',
   setPresence: 'own',
   removeThreads: 'own',
@@ -257,6 +263,9 @@ export const ACCESS: Record<string, Access> = {
   // its desktop app; only the main Mac's key (and paired phones) writes.
   userPrefs: 'shared',
   setUserPrefs: 'owner',
+  // Project tasks (API 122): each runner its own projects' tasks.
+  projectTasks: 'own',
+  putProjectTasks: 'own',
   threadIndexSince: 'owner',
   otherRunnersThreads: 'owner',
   addRunnerKey: 'owner',
@@ -285,6 +294,8 @@ export const ACCESS: Record<string, Access> = {
   remoteBody: 'owner',
   // The pictures pasted into another runner's messages, with their URLs (API 87).
   picturesAtSeqs: 'owner',
+  // Another runner's design review stills, clips, sounds and HTML files (API 131).
+  reviewImages: 'owner',
   // Asking another runner (relay.ts): a runner key files and reads back its
   // own requests; only the main Mac's runner reads any and answers them.
   fileRequest: 'own',
@@ -298,6 +309,7 @@ export const ACCESS: Record<string, Access> = {
   startMove: 'owner',
   cancelMove: 'owner',
   moves: 'own',
+  move: 'own',
   moveInfo: 'own',
   moveReady: 'own',
   moveFrozen: 'own',
@@ -324,6 +336,8 @@ export const ACCESS: Record<string, Access> = {
   boxCloudToken: 'own',
   mintBootToken: 'owner',
   archiveBox: 'owner',
+  // Deleting an archived thread on a virtual runner, from the Mac app.
+  deleteThread: 'owner',
   boxSaved: 'own',
 };
 
@@ -605,6 +619,7 @@ export const BOX_CALLS: ReadonlySet<string> = new Set([
   'runnerRequest',
   'closeRequest',
   'moves',
+  'move',
   'moveInfo',
   'moveReady',
   'moveFrozen',
@@ -625,7 +640,7 @@ export const BOX_CALLS: ReadonlySet<string> = new Set([
  * save (lib.ts keyUsed). runner-access.test.ts checks this against the
  * functions themselves.
  */
-export const BOX_READS: ReadonlySet<string> = new Set(['threadsOf', 'sharedThreads', 'messageHeads', 'replyImages', 'shareImages', 'pendingCommands', 'runnerRequest', 'moves', 'moveChunks']);
+export const BOX_READS: ReadonlySet<string> = new Set(['threadsOf', 'sharedThreads', 'messageHeads', 'replyImages', 'shareImages', 'pendingCommands', 'runnerRequest', 'moves', 'move', 'moveChunks']);
 
 /** The gate at the top of every function. One not in ACCESS is owner-only; a box key has BOX_CALLS alone. */
 export function mayCall(c: Caller, fn: string): boolean {

@@ -63,7 +63,7 @@ import {
   type UserMark,
 } from './review-model';
 
-export type CanvasPicture = {
+type CanvasPicture = {
   url: string;
   width?: number;
   height?: number;
@@ -71,17 +71,18 @@ export type CanvasPicture = {
   cardUrl?: string;
 };
 
-export type ShotKey = `${number}:${number}`;
-export const shotKey = (o: number, s: number): ShotKey => `${o}:${s}`;
+type ShotKey = `${number}:${number}`;
+const shotKey = (o: number, s: number): ShotKey => `${o}:${s}`;
 
-export type PlaybackKind = 'clip' | 'sound' | 'page';
-export type CanvasPlayback = { kind: PlaybackKind; option: number; shot: number };
+type PlaybackKind = 'clip' | 'sound' | 'page';
 
 export type CanvasSnapshot = {
   stop: number;
   stops: number;
   lit: string;
   roaming: boolean;
+  /** A fly to a stop or a place is still under way (it lands on a frame at 650 ms). */
+  flying: boolean;
   camera: [number, number, number];
   stopRect: [number, number, number, number] | null;
   peek: number | null;
@@ -131,7 +132,7 @@ const MARKER = 22;
 const HTML_LOGICAL_WIDTH = 1024;
 const MAX_LIVE_IFRAMES = 12;
 
-export type ReviewCanvasViewProps = {
+type ReviewCanvasViewProps = {
   review: DesignReview;
   draft: ReviewDraft;
   pictures: Map<string, CanvasPicture>;
@@ -151,8 +152,10 @@ export type ReviewCanvasViewProps = {
   onAddMark: (mark: Omit<UserMark, 'n'>) => void;
   onMarkLimitHit?: () => void;
   onSnapshot?: (snapshot: CanvasSnapshot) => void;
-  /** Where live HTML cards take the mouse wheel themselves, in viewport px [x, y, w, h]. */
-  onScrollZones?: (zones: [number, number, number, number][]) => void;
+  /** Where live HTML cards sit + their card token, in viewport px [x, y, w, h, token]. */
+  onScrollZones?: (zones: [number, number, number, number, string][]) => void;
+  /** True when the native WebView owns mouse-wheel zoom and trackpad pan directly. */
+  nativeWheel?: boolean;
   onRequestMoveTool?: () => void;
 };
 
@@ -201,6 +204,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     onMarkLimitHit,
     onSnapshot,
     onScrollZones,
+    nativeWheel = false,
     onRequestMoveTool,
   },
   ref,
@@ -322,7 +326,9 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     setCameraState(c);
   }, []);
 
-  const flight = useRef<{ from: Camera; to: Camera; start: number; frame: number } | null>(null);
+  const flight = useRef<{ from: Camera; to: Camera; start: number; frame: number; timer: number } | null>(null);
+  // Whether a fly is under way, as state so the host hears when one sets off and lands.
+  const [flying, setFlying] = useState(false);
   const [stop, setStop] = useState(0);
   const stopRef = useRef(stop);
   const [roaming, setRoaming] = useState(false);
@@ -344,27 +350,38 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
   const land = useCallback(() => {
     if (!flight.current) return;
     cancelAnimationFrame(flight.current.frame);
+    clearTimeout(flight.current.timer);
     flight.current = null;
+    setFlying(false);
   }, []);
 
   const fly = useCallback(
     (to: Camera) => {
       land();
       const from = cameraRef.current;
-      const f = { from, to, start: performance.now(), frame: 0 };
+      const f = { from, to, start: performance.now(), frame: 0, timer: 0 };
+      const arrive = () => {
+        if (flight.current !== f) return;
+        cancelAnimationFrame(f.frame);
+        clearTimeout(f.timer);
+        flight.current = null;
+        setFlying(false);
+        setCamera(to);
+      };
       const stepFrame = () => {
         if (flight.current !== f) return;
         const k = (performance.now() - f.start) / M.flightMs;
-        if (k >= 1) {
-          flight.current = null;
-          setCamera(to);
-          return;
-        }
+        if (k >= 1) return arrive();
         setCamera(toward(f.from, f.to, ease(k), { w: areaRef.current.w, h: areaRef.current.h }));
         f.frame = requestAnimationFrame(stepFrame);
       };
       flight.current = f;
+      setFlying(true);
       f.frame = requestAnimationFrame(stepFrame);
+      // WebKit draws no frames for a window out of sight (minimised, covered,
+      // the screen locked), so the clock lands it too, as the app's own board
+      // does: else it says it's still flying, at the old place, till it's seen.
+      f.timer = window.setTimeout(arrive, M.flightMs + 50);
     },
     [land, setCamera],
   );
@@ -740,6 +757,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       stops: stopsRef.current.length,
       lit: formatLit(s?.lit),
       roaming: roamingRef.current,
+      flying,
       camera: [cameraRef.current.s, cameraRef.current.tx, cameraRef.current.ty],
       stopRect: s ? [s.rect.x, s.rect.y, s.rect.w, s.rect.h] : null,
       peek: null,
@@ -747,37 +765,42 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       playing: playingKind,
       liveCards: liveCardsList,
     };
-  }, [playback.key, playback.kind, liveCardsList]);
+  }, [playback.key, playback.kind, liveCardsList, flying]);
 
   // Notify host when discrete board state changes (and throttled during camera moves).
   useEffect(() => {
     onSnapshot?.(buildSnapshot());
   }, [stop, stops.length, roaming, playback.key, playback.kind, playback.playing, liveCardsList, camera.s, camera.tx, camera.ty, onSnapshot, buildSnapshot]);
 
-  // Tell the host where a wheel should scroll the live page under it rather than zoom the
-  // board: the macOS host takes the mouse wheel for zoom before WebKit sees it, so it needs
-  // to know which spots to leave alone. Only while the page itself takes the pointer.
+  // Tell the host where live HTML cards sit (plus each card's tb-card:// token) so the
+  // macOS host can pass mouse-wheel scroll to genuinely scrollable cards while zooming over
+  // non-scrollable cards and the board. Cleared while a marking tool, Space or drag is active.
   useEffect(() => {
     if (!onScrollZones) return;
     const el = canvasRef.current;
-    const zones: [number, number, number, number][] = [];
+    const zones: [number, number, number, number, string][] = [];
     if (el && board && tool === 'move' && !spaceDown && !draggingBoard) {
       const box = el.getBoundingClientRect();
       for (const lo of board.options) {
+        const opt = review.options[lo.index];
         for (const sl of lo.shots) {
           if (!liveFrameKeys.has(shotKey(lo.index, sl.shot))) continue;
+          const shot = opt?.shots[sl.shot];
+          const cardUrl = shot ? pictures.get(shot.src)?.cardUrl : undefined;
+          const token = cardUrl?.match(/^tb-card:\/\/([^/]+)\//)?.[1];
+          if (!token) continue;
           const r = screenRect(camera, sl.picture);
           const x0 = Math.max(0, r.x);
           const y0 = Math.max(0, r.y);
           const x1 = Math.min(box.width, r.x + r.w);
           const y1 = Math.min(box.height, r.y + r.h);
           if (x1 <= x0 || y1 <= y0) continue;
-          zones.push([box.left + x0, box.top + y0, x1 - x0, y1 - y0].map((n) => Math.round(n)) as [number, number, number, number]);
+          zones.push([Math.round(box.left + x0), Math.round(box.top + y0), Math.round(x1 - x0), Math.round(y1 - y0), token]);
         }
       }
     }
     onScrollZones(zones);
-  }, [onScrollZones, board, tool, spaceDown, draggingBoard, liveFrameKeys, camera, view.w, view.h]);
+  }, [onScrollZones, board, review, pictures, tool, spaceDown, draggingBoard, liveFrameKeys, camera, view.w, view.h]);
 
   useImperativeHandle(
     ref,
@@ -918,6 +941,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     if (!el) return;
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
+      if (nativeWheel) return;
       land();
       const a = wheelAction({
         deltaX: e.deltaX,
@@ -934,6 +958,8 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     let gestureScale = 1;
     const gStart = (e: Event) => {
       e.preventDefault();
+      // A pinch takes the camera, as a wheel does: a fly left going would land over it.
+      land();
       gestureScale = 1;
     };
     const gChange = (e: Event) => {
@@ -952,7 +978,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       el.removeEventListener('gesturestart', gStart);
       el.removeEventListener('gesturechange', gChange);
     };
-  }, [land, setCamera]);
+  }, [land, setCamera, nativeWheel]);
 
   const lit: Lit | undefined = !roaming && stops[stop] && litDims(stops[stop]!.lit) ? stops[stop]!.lit : undefined;
   const litKind = lit?.kind;
@@ -1372,8 +1398,10 @@ function Still({ url, preview, isPage, onSize }: { url?: string; preview: boolea
     return isPage ? <span className="spinner rb-still-spin" /> : <div className="rb-still-note">The preview is on its way from the Mac.</div>;
   }
   if (failed) return <div className="rb-still-note">Couldn’t load this picture.</div>;
-  // Native stills are captured and bounded by the native host before its
-  // private scheme serves them. Web storage, including legacy files, is checked here.
+  // The native host's private scheme serves only stills it decoded within the
+  // desktop's picture budget and remade as bounded PNGs, held in its books
+  // while the review is open (html_canvas.rs, still_for_webkit; Daybreak 236).
+  // Web storage, including legacy files, is checked here.
   const Picture = url.startsWith('tb-canvas:') ? 'img' : BudgetedPicture;
   return (
     <>
@@ -1407,7 +1435,7 @@ function maxBottom(b: BoardLayout) {
   return b.bounds.y + b.bounds.h;
 }
 
-export function markPlace(board: BoardLayout, review: DesignReview, m: UserMark): { part: Rect; points: Point[] } | undefined {
+function markPlace(board: BoardLayout, review: DesignReview, m: UserMark): { part: Rect; points: Point[] } | undefined {
   const o = review.options.findIndex((x) => x.id === m.optionId);
   const laid = board.options[o]?.shots[m.shot];
   if (!laid) return undefined;

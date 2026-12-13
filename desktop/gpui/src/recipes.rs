@@ -39,7 +39,7 @@ use threadbear_core::chrono::Local;
 use threadbear_core::recipes::{
     self as rules, Day, Recipe, RecipeDetail, RecipeSetupItem, RecipeState,
 };
-use threadbear_core::tour::Intro;
+use threadbear_core::tour::DOCS_SITE;
 
 /// The gallery's cards: as many columns of at least this width as fit.
 const CARD_MIN: f32 = 248.;
@@ -587,7 +587,7 @@ impl Threadbear {
             }
             (_, true) => format!(
                 "On. Turn it off to pause {}",
-                if recipe.experiment.is_some() {
+                if recipe.is_runner_feature() {
                     "it"
                 } else {
                     "its schedules"
@@ -595,7 +595,7 @@ impl Threadbear {
             ),
             (_, false) => format!(
                 "Off. Turn it on to {}",
-                if recipe.experiment.is_some() {
+                if recipe.is_runner_feature() {
                     "start it again"
                 } else {
                     "resume its schedules"
@@ -676,12 +676,12 @@ impl Threadbear {
                 .cursor_pointer()
                 .hover(|s| s.bg(style::hover_fill(cx))),
             "recipes-help-home",
-            "Quick intro to how recipes work",
+            "Read what recipes are and how they work, in the docs",
             gpui_kit::Role::Button
         )
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.tour_replay_intro(Intro::Recipes, window, cx);
-        }))
+        .on_click(|_: &ClickEvent, _, cx| {
+            crate::open_gate::open_web(&format!("{DOCS_SITE}/recipes"), cx);
+        })
         .child(icon("questionmark.circle", 13., secondary))
         .child("How recipes work");
         let header = h_flex()
@@ -1205,7 +1205,7 @@ impl Threadbear {
                         .disabled(removing)
                         .tooltip("More recipe actions"),
                     px(176.),
-                    move |mut menu: PopupMenu, _, _, _| {
+                    move |mut menu: PopupMenu, owner_handle, _, _| {
                         if let Some(path) = folder.clone() {
                             menu = menu.item(
                                 PopupMenuItem::new("Open folder")
@@ -1223,10 +1223,18 @@ impl Threadbear {
                         menu.item(
                             PopupMenuItem::new("Remove recipe")
                                 .icon(icons::symbol("trash"))
-                                .on_click(move |_, window, cx| {
-                                    let id = remove_id.clone();
-                                    app.update(cx, |this, cx| this.remove_recipe(id, window, cx))
-                                        .ok();
+                                .on_click(move |_, _, cx| {
+                                    // The click's window is the floating menu, which
+                                    // closes now: the confirm goes on the owner window.
+                                    let (app, id) = (app.clone(), remove_id.clone());
+                                    cx.defer(move |cx| {
+                                        let _ = owner_handle.update(cx, |_, owner_w, cx| {
+                                            app.update(cx, |this, cx| {
+                                                this.remove_recipe(id, owner_w, cx)
+                                            })
+                                            .ok();
+                                        });
+                                    });
                                 }),
                         )
                     },
@@ -1692,7 +1700,11 @@ impl Threadbear {
                     detail: Some(line),
                 });
             }
-            if recipe.state == RecipeState::SettingUp && !has_live_schedule && !recipe.instant {
+            if recipe.state == RecipeState::SettingUp
+                && !has_live_schedule
+                && !recipe.instant
+                && !recipe.is_runner_feature()
+            {
                 items.push(RecipeSetupItem {
                     kind: "schedule".to_owned(),
                     title: "Setting up its schedule".to_owned(),
@@ -1701,7 +1713,19 @@ impl Threadbear {
                     ),
                 });
             }
-            let has_live_feature = if let Some(exp) = &recipe.experiment {
+            let has_live_feature = if recipe.feature.is_some() {
+                let status = match recipe.state {
+                    RecipeState::SettingUp => "setting up in its thread",
+                    _ if recipe.state.switch_on() => "on with this switch",
+                    _ => "off with this switch",
+                };
+                items.push(RecipeSetupItem {
+                    kind: "feature".to_owned(),
+                    title: "Runner feature".to_owned(),
+                    detail: Some(format!("Built into Threadbear, {status}")),
+                });
+                true
+            } else if let Some(exp) = &recipe.experiment {
                 let on = recipe.state.switch_on();
                 items.push(RecipeSetupItem {
                     kind: "feature".to_owned(),
@@ -2084,7 +2108,7 @@ fn header_fill(recipe: &Recipe, radius: f32) -> AnyElement {
         Some(path) => fill
             .overflow_hidden()
             .child(
-                img(crate::fit_picture::icon_source(path))
+                img(crate::fit_picture::icon_source(path, None))
                     .size_full()
                     .object_fit(ObjectFit::Cover),
             )

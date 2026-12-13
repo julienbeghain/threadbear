@@ -19,12 +19,16 @@ import {
   loginOk,
   isBackup,
   nextLogin,
+  nextSpendLimitWait,
+  SPEND_LIMIT_MAX_WAIT_MS,
+  parseResetIn,
   pickInPool,
   poolForFolder,
   poolLine,
   poolProviders,
   readPools,
   roomWait,
+  standInFor,
   validatePools,
 } from '../../src/pools.ts';
 
@@ -192,6 +196,30 @@ test('backAt and blockedUntil: when a login has room again', () => {
   assert.equal(backAt(acct('a', { five: 50, week: 3 }), NOW), undefined);
   assert.equal(blockedUntil(acct('a', { five: 0, resets: 30 }), NOW), NOW + 30 * 60_000);
   assert.equal(blockedUntil(acct('a'), NOW), NOW + UNKNOWN_WAIT_MS);
+  // Relative reset times in usage-limit error messages (e.g. Antigravity's
+  // "Your limit will reset in 2 days, 17 hours."), safely capped at 7 days.
+  assert.equal(parseResetIn('Your limit will reset in 2 days, 17 hours.'), (2 * 24 + 17) * 3600_000);
+  assert.equal(parseResetIn('Resets in 1h32m53s.'), (3600 + 32 * 60 + 53) * 1000);
+  assert.equal(parseResetIn('Your limit will reset in 5 minutes and 30 seconds.'), (5 * 60 + 30) * 1000);
+  assert.equal(parseResetIn('Your limit will reset in 999 days.'), 7 * 24 * 3600_000);
+  assert.equal(parseResetIn('Your limit will reset in 2 months.'), undefined);
+  assert.equal(parseResetIn('Your limit will reset in a few minutes or so.'), undefined);
+  assert.equal(
+    blockedUntil(acct('a'), NOW, 'antigravity-main is out of Gemini usage (Usage Limit Reached: Your limit will reset in 2 days, 17 hours).'),
+    NOW + (2 * 24 + 17) * 3600_000,
+  );
+  // Exhausted main window's exact reset beats message text; stale non-zero windows defer to message text.
+  assert.equal(blockedUntil(acct('a', { five: 0, resets: 30 }), NOW, 'Your limit will reset in 2 days, 17 hours.'), NOW + 30 * 60_000);
+  assert.equal(blockedUntil(acct('a', { five: 50, resets: 30 }), NOW, 'Your limit will reset in 2 days, 17 hours.'), NOW + (2 * 24 + 17) * 3600_000);
+  // standInFor works for signed-out Codex logins as well as Claude.
+  const codexOut = { ...acct('codex-main', { provider: 'codex', week: 80 }), signedOut: true };
+  const codexOk = acct('codex-2', { provider: 'codex', week: 40 });
+  const codexPool: Pool = { id: 'codex', title: 'Codex', accountIds: ['codex-main', 'codex-2'] };
+  assert.deepEqual(standInFor([codexPool], [codexOut, codexOk], 'codex-main', '/tmp'), { poolId: 'codex', accountId: 'codex-2' });
+  // A pool kept for certain folders stands in only in them.
+  const keptPool: Pool = { ...codexPool, id: 'work', folders: ['/srv/work'] };
+  assert.equal(standInFor([keptPool], [codexOut, codexOk], 'codex-main', '/tmp'), undefined);
+  assert.deepEqual(standInFor([keptPool], [codexOut, codexOk], 'codex-main', '/srv/work/app'), { poolId: 'work', accountId: 'codex-2' });
 });
 
 test('limitWhy and poolLine: the words in move notes and list_accounts', () => {
@@ -239,4 +267,20 @@ test('same provider wins even on backup; main and backup provider order is stabl
   assert.equal(nextLogin(pool, accounts, { accountId: 'c', provider: 'claude' }, NOW).accountId, 'g');
   pool.backup!.g = false;
   assert.equal(nextLogin(pool, accounts, { accountId: 'c', provider: 'claude' }, NOW).accountId, 'g');
+});
+
+test('a spend limit refused again straight after its wait waits twice as long, up to six hours', () => {
+  const now = 1_800_000_000_000;
+  const first = nextSpendLimitWait(undefined, now);
+  assert.deepEqual(first, { wait: UNKNOWN_WAIT_MS, until: now + UNKNOWN_WAIT_MS });
+  // Another thread on the login hears the same refusal: the wait stands.
+  assert.equal(nextSpendLimitWait(first, now + 60_000), first);
+  // The try a minute after the wait is refused too.
+  const second = nextSpendLimitWait(first, first.until + WAIT_SLACK_MS);
+  assert.equal(second.wait, 2 * UNKNOWN_WAIT_MS);
+  let last = second;
+  for (let i = 0; i < 6; i++) last = nextSpendLimitWait(last, last.until + WAIT_SLACK_MS);
+  assert.equal(last.wait, SPEND_LIMIT_MAX_WAIT_MS);
+  // Refused long after the last wait ended: a new run of them.
+  assert.equal(nextSpendLimitWait(last, last.until + UNKNOWN_WAIT_MS + 1).wait, UNKNOWN_WAIT_MS);
 });

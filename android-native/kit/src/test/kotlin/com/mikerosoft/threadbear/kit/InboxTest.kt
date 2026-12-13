@@ -10,18 +10,22 @@ import kotlin.test.assertTrue
 import kotlinx.serialization.json.JsonObject
 
 class InboxTest {
-    @Test fun coordinatorsStayPutAndQuestionsCount() {
-        val asleep = thread("a", 0, snoozed = true).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING)
-        val asking = thread("b", 0, needsYou = true).copy(title = "Beta coordinator", coordinatorProjectId = "p_b", waitState = WaitState.CARD, starredAt = NOW)
+    @Test fun quietCoordinatorsSortThroughNormalSections() {
+        val asleep = thread("a", 0).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING)
+        val asking = thread("b", 0, needsYou = true).copy(title = "Beta coordinator", coordinatorProjectId = "p_b", waitState = WaitState.CARD)
+        val starred = thread("s", 0).copy(title = "Starred coordinator", coordinatorProjectId = "p_s", waitState = WaitState.HIBERNATING, starredAt = NOW)
         val gone = thread("c", 0).copy(coordinatorProjectId = "p_c", archivedAt = NOW)
-        val sections = InboxSections.build(listOf(asking, gone, asleep), NOW)
-        assertEquals(listOf("a", "b"), sections.coordinators.map { it.threadId })
-        assertTrue(sections.starred.isEmpty() && sections.inbox.isEmpty() && sections.running.isEmpty())
+        val scheduled = thread("d", 0).copy(coordinatorProjectId = "p_d", waitState = WaitState.SCHEDULED)
+        val sections = InboxSections.build(listOf(asking, gone, asleep, starred, scheduled), NOW)
+        assertEquals(listOf("s"), sections.starred.map { it.threadId })
+        assertEquals(listOf("b"), sections.inbox.map { it.threadId })
+        assertEquals(listOf("d"), sections.scheduled.map { it.threadId })
+        assertTrue(sections.running.isEmpty())
         assertEquals(1, sections.needsYouCount)
         assertFalse(sections.isEmpty)
-        assertEquals(listOf("b"), ThreadSearch.of("Beta coordinator", sections, emptyList(), emptyList()).coordinators.map { it.threadId })
-        assertTrue(InboxSections.hibernating(emptyList(), listOf(asleep), emptyMap()).isEmpty())
-        assertEquals(PhoneSection.COORDINATORS, PhoneSection.entries.first())
+        assertEquals(listOf("b"), ThreadSearch.of("Beta coordinator", sections, emptyList(), emptyList()).inbox.map { it.threadId })
+        assertEquals(listOf("a", "d"), InboxSections.hibernating(sections.scheduled, listOf(asleep), emptyMap()).map { it.threadId })
+        assertEquals(PhoneSection.STARRED, PhoneSection.entries.first())
     }
 
     @Test fun ordersByUrgencyThenNewest() {
@@ -258,6 +262,17 @@ class InboxTest {
         val p = Hibernate.presets(NOW, utc)
         assertEquals(listOf("hour", "evening", "tomorrow", "monday"), p.map { it.id })
         assertEquals(java.time.Instant.parse("2026-11-09T09:00:00Z"), p.last().date)
+    }
+
+    @Test fun aCardLeftOpenWhileHibernatingIsNotMarkedRead() {
+        // R19 (2 Dec): with a wait state, only `card` counted as a card, so
+        // opening a hibernating thread whose card was still open marked it
+        // read; the iPhone checks the card and status as well.
+        val asleep = thread("h", 1, needsYou = true).copy(status = ThreadStatus.WAITING, unread = true, waitState = WaitState.HIBERNATING)
+        assertFalse(InboxSections.shouldMarkSeen(asleep))
+        assertFalse(MarkSeenGate().shouldSend(asleep))
+        // Without the card it's read on opening, as before.
+        assertTrue(MarkSeenGate().shouldSend(asleep.copy(status = ThreadStatus.IDLE)))
     }
 
     @Test fun markSeenGateDoesNotLoopOnPendingReviewsOrStickyNeedsYou() {

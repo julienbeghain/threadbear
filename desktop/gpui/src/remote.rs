@@ -88,7 +88,7 @@ impl RemoteState {
     }
 
     /// `runners.list` leaves nothing out, so a box's runner that heartbeats
-    /// would show as a machine in Move to, the Runners panel and the
+    /// would show as a machine in Move to, Settings > Runners and the
     /// schedule editor: those go by this list, kept to machines.
     pub(crate) fn keep_machines(&mut self) {
         let boxes: HashSet<String> = self
@@ -254,7 +254,7 @@ impl Threadbear {
         self.remote.index = remote;
         self.remote.keep_machines();
         self.remote.heard = true;
-        // Mike's runner order, for the Runners panel.
+        // Mike's runner order, for Settings > Runners.
         self.receive_runner_order();
         self.apply_remote_index(true, cx);
         self.consider_milestone(cx);
@@ -447,12 +447,16 @@ impl Threadbear {
     }
 
     /// `runnerName(of:)`: "bruce" for another runner's thread.
+    /// A thread on a virtual runner is named after it ("Cloud (Fly)"):
+    /// its box's own name is only its machine's id.
     pub(crate) fn runner_name_of(&self, runner_id: &str) -> String {
-        self.remote
-            .runners
-            .iter()
-            .find(|r| r.id == runner_id)
-            .map_or_else(|| "another Mac".to_owned(), |r| r.name.clone())
+        let Some(r) = self.remote.runners.iter().find(|r| r.id == runner_id) else {
+            return "another Mac".to_owned();
+        };
+        match r.runner_box.as_ref().and_then(|b| b.service.as_deref()) {
+            Some(service) => self.service_name_of(service),
+            None => r.name.clone(),
+        }
     }
 
     /// `runnerLabel(of:)`: the runner's name on a sidebar row ("m5",

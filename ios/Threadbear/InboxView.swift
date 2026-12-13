@@ -8,6 +8,8 @@ struct InboxView: View {
     /// What Back has popped, for a swipe left on a thread (PageSwipe.swift).
     @State private var forward = ForwardStack()
     @State private var composing = false
+    @State private var projectsShown = false
+    @State private var projectShown: ProjectTarget?
     @State private var composeText = ""
     @State private var hibernateTarget: PhoneThread?
     @State private var renameTarget: PhoneThread?
@@ -45,6 +47,49 @@ struct InboxView: View {
                                 .foregroundStyle(.secondary)
                         } footer: {
                             Text("Anything you send waits until it's back.")
+                        }
+                    }
+                    if !model.artifactAccessRequests.isEmpty {
+                        Section {
+                            ForEach(model.artifactAccessRequests.prefix(4)) { req in
+                                let resolving = model.resolvingAccessRequests[req.id]
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Label(req.headline, systemImage: "globe")
+                                        .font(.subheadline.weight(.medium))
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            model.resolveArtifactAccessRequest(req, makePublic: true)
+                                        } label: {
+                                            if resolving == true {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Text("Make public")
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(resolving != nil)
+                                        Button {
+                                            model.resolveArtifactAccessRequest(req, makePublic: false)
+                                        } label: {
+                                            if resolving == false {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Text("Ignore")
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(resolving != nil)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            if let err = model.accessRequestError {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
                         }
                     }
                     if query.trimmingCharacters(in: .whitespaces).isEmpty, !model.starting.isEmpty {
@@ -106,6 +151,13 @@ struct InboxView: View {
                             Image(systemName: "line.3.horizontal")
                         }
                     }
+                    if model.hasProjectTasks {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { projectsShown = true } label: { Image(systemName: "square.stack") }
+                                .accessibilityLabel("Projects")
+                                .accessibilityHint("Each project's State and tasks")
+                        }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { composing = true } label: { Image(systemName: "square.and.pencil") }
                             .accessibilityLabel("New thread")
@@ -115,6 +167,19 @@ struct InboxView: View {
                     if model.opensSettingsAtLaunch || model.opensRunnerOrderAtLaunch {
                         model.opensSettingsAtLaunch = false
                         settingsOpen = true
+                    }
+                }
+                .sheet(isPresented: $projectsShown) {
+                    ProjectsList { id in path.append(id) }
+                }
+                // `-ThreadbearProject <projectId>`: start with its sheet open, for screenshots.
+                .sheet(item: $projectShown) { target in
+                    ProjectSheet(target: target) { id in path.append(id) }
+                }
+                .onAppear {
+                    let args = ProcessInfo.processInfo.arguments
+                    if projectShown == nil, let i = args.firstIndex(of: "-ThreadbearProject"), i + 1 < args.count {
+                        projectShown = ProjectTarget(runnerId: "", projectId: args[i + 1])
                     }
                 }
                 .sheet(isPresented: $composing, onDismiss: {
@@ -196,15 +261,18 @@ struct InboxView: View {
                 }
                 .onChange(of: model.openThreadId, initial: true) { _, id in
                     guard let id else { return }
-                    path = [id]
+                    if id.hasPrefix("artifact-access-") {
+                        path = []
+                    } else {
+                        path = [id]
+                    }
                     model.openThreadId = nil
                 }
                 // `-ThreadbearScrollTo`: once the rows are there.
                 .onChange(of: model.loaded.contains(.inbox), initial: true) { _, loaded in
                     guard loaded, let id = model.scrollToThreadId else { return }
                     model.scrollToThreadId = nil
-                    let under: PhoneSection = model.sections.coordinators.contains { $0.threadId == id } ? .coordinators
-                        : model.sections.running.contains { $0.threadId == id } ? .running
+                    let under: PhoneSection = model.sections.running.contains { $0.threadId == id } ? .running
                         : model.sections.starred.contains { $0.threadId == id } ? .starred : .inbox
                     Task {
                         try? await Task.sleep(for: .milliseconds(300))
@@ -276,8 +344,8 @@ struct InboxView: View {
         } else if count != 0 {
             Section {
                 if !model.folds.isFolded(section) {
-                    if section == .coordinators || section == .starred || section == .running {
-                        rows(model.threads(section), running: section == .running, starred: section == .starred, coordinator: section == .coordinators)
+                    if section == .starred || section == .running {
+                        rows(model.threads(section), running: section == .running, starred: section == .starred)
                     } else if section == .hibernating {
                         // The scheduled ones are in the inbox list already;
                         // the snoozed ones load once it's opened.
@@ -304,9 +372,6 @@ struct InboxView: View {
             ContentUnavailableView.search(text: query.trimmingCharacters(in: .whitespaces))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
-        }
-        if !search.coordinators.isEmpty {
-            Section { rows(search.coordinators, coordinator: true) } header: { SectionHeading(title: "Coordinators", icon: "folder") }
         }
         if !search.starred.isEmpty {
             Section { rows(search.starred, starred: true) } header: { SectionHeading(title: "Starred", icon: "star") }
@@ -371,19 +436,19 @@ struct InboxView: View {
     /// and another coming, not the same row moved: a List moving one between
     /// sections redrew its old look sliding about inside the new row. The
     /// picture flying over the list (RowFlight.swift) is what travels.
-    private func rows(_ threads: [PhoneThread], running: Bool = false, starred: Bool = false, coordinator: Bool = false) -> some View {
-        let under: PhoneSection = coordinator ? .coordinators : running ? .running : starred ? .starred : .inbox
+    private func rows(_ threads: [PhoneThread], running: Bool = false, starred: Bool = false) -> some View {
+        let under: PhoneSection = running ? .running : starred ? .starred : .inbox
         return ForEach(threads.map { (key: RowFrames.row($0.threadId, under: under), thread: $0) }, id: \.key) {
-            row($0.thread, running: running, starred: starred, coordinator: coordinator)
+            row($0.thread, running: running, starred: starred)
         }
     }
 
-    @ViewBuilder private func row(_ thread: PhoneThread, running: Bool = false, scheduled: Bool = false, starred: Bool = false, coordinator: Bool = false) -> some View {
-        // Pinned coordinator and starred rows can stay here while asleep.
-        let asleep = (starred || coordinator) && InboxSections.isSnoozed(thread, now: model.now)
+    @ViewBuilder private func row(_ thread: PhoneThread, running: Bool = false, scheduled: Bool = false, starred: Bool = false) -> some View {
+        // Starred rows stay here even while asleep.
+        let asleep = starred && InboxSections.isSnoozed(thread, now: model.now)
         // A plain row, not a NavigationLink: the Mac's rows have no
         // chevron, and the status sits where it would go.
-        let under: PhoneSection = coordinator ? .coordinators : running ? .running : scheduled ? .hibernating : starred ? .starred : .inbox
+        let under: PhoneSection = running ? .running : scheduled ? .hibernating : starred ? .starred : .inbox
         Button { path.append(thread.threadId) } label: {
             ThreadRow(thread: thread, underRunning: running, wake: scheduled ? model.wakes[thread.threadId] : nil, asleep: asleep)
                 .reportsFrame(RowFrames.row(thread.threadId, under: under), to: model.rowFrames)
