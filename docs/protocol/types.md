@@ -95,6 +95,7 @@ type ModelChoice = {
   model: string         // the full id it runs as ("claude-opus-5-5")
   title: string         // "Opus 5.5"
   description?: string
+  supportsFastMode?: true // the login offers Fast for this model (local desktop only)
   effortLevels?: EffortLevel[] // absent when the model takes no effort level
   defaultEffort?: EffortLevel  // the model's own level, when the CLI says (Codex)
 }
@@ -275,15 +276,6 @@ type ThreadSummary = {
                         // and the strong model's one line on why you didn't
                         // need to see it. Only while archivedAt is set and
                         // archivedBy is "threadbear" (threads.md, "Inbox guess")
-  coordinatorProjectId?: string // Optional project coordinator. Nonempty project id;
-                        // identifies the project home to open on desktop. Sorts
-                        // through the ordinary sections (Hibernating when idle,
-                        // Inbox when needing the user, Starred when starred).
-                        // Missing or malformed: ordinary thread.
-                        // Mirrored in thread/index rows from backend API 102.
-                        // No registry on another Mac is required to show its row.
-                        // Reading leaves open questions waiting; replying uses
-                        // the ordinary message and card-answer paths.
   starredAt?: string    // Mike starred it, at this time: it stays in the
                         // Starred section above the Inbox, hibernating or
                         // not, oldest star first. Kept while archived, when
@@ -346,6 +338,21 @@ type ThreadWorktree = {
   branch: string        // "thread/ab12cd34"
   mainCheckout: string  // the checkout with main checked out, where it lands
   path: string          // the worktree's root folder
+}
+
+// Something still open on a done card (see Loose ends in threads.md).
+type LooseEnd = {
+  kind: "unlanded" | "uncommitted" | "unpushed" | "unmerged" | "thread" | "running" | "scheduled"
+                        // show an unknown kind as its text
+  text: string          // the whole line in plain words: "PR #59 in
+                        // components-submissions-directory isn't merged"
+  threadId?: string     // thread: the thread it started
+  at?: string           // scheduled: when it runs next
+  url?: string          // unmerged with an open PR: the PR's address,
+                        // "https://github.com/<owner>/<repo>/pull/59"
+  label?: string        // with url: the chip's words, "<repo> #59"
+  after?: string        // with url: the words after the chip, "isn't merged"
+                        // or "is still a draft"
 }
 
 // A project a thread is in, as its summary shows it.
@@ -575,6 +582,10 @@ type LibrarianReason =
                         // were rewritten shorter (an entry only: threadId is
                         // "", projectIds has the project; the old notes are
                         // kept in <data dir>/project-notes, the last 5 each)
+  | "tasks"             // a project's open tasks or questions nobody had
+                        // changed in a week, or past their date, were closed
+                        // as already settled or overtaken (an entry only:
+                        // threadId is "", projectIds has the project)
 
 type LibrarianJob = {
   threadId: string

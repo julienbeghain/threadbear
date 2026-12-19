@@ -180,6 +180,7 @@ const DECISIONS_CHARS = 32_000;
 const COMMAND_TIMEOUT_MS = 120_000;
 
 type MailWatchHost = {
+  matchWatchEmail?(email: Email, text: string): { id: string; title: string }[];
   mailThreads(): MailThread[];
   wakeForMail(threadId: string, text: string): boolean;
   holdMail(threadId: string, text: string, line: string): boolean;
@@ -519,28 +520,35 @@ export class MailWatch {
       }
       const seen = new Set(s.seen);
       const fresh: Email[] = [];
-      const buildDecisions: MailDecision[] = [];
+      const directDecisions: MailDecision[] = [];
       const loggedDecisions: Array<{ id: string; outcome: MailDecisionOutcome; actions: MailDecisionAction[]; why?: string }> = [];
       let ignored = 0;
       for (const email of emails) {
         if (seen.has(email.id)) continue;
-        if (isBuildEmail(email)) {
+        const matches = this.d.host.matchWatchEmail?.(email, emailBlock(email));
+        if (matches?.length) {
+          seen.add(email.id);
+          s.seen.push(email.id);
+          out.woke += matches.length;
+          out.emails++;
+          directDecisions.push({ email: decisionEmail(email), outcome: 'handled', actions: ['woke'], threads: matches, why: 'Matched an explicit event watch' });
+        } else if (isBuildEmail(email)) {
           seen.add(email.id);
           s.seen.push(email.id);
           ignored++;
           const d: MailDecision = { email: decisionEmail(email), outcome: 'ignored', actions: ['build'], why: 'Automated CI/build notification' };
-          buildDecisions.push(d);
+          directDecisions.push(d);
           loggedDecisions.push({ id: d.email.id, outcome: d.outcome, actions: d.actions, why: d.why });
         } else if (fresh.length < PER_LOOK) {
           seen.add(email.id);
           fresh.push(email);
         }
       }
-      out.emails = fresh.length + ignored;
+      out.emails += fresh.length + ignored;
       if (ignored) out.ignored = ignored;
-      if (buildDecisions.length) {
+      if (directDecisions.length) {
         this.write(s);
-        await this.markDecisions(settings, buildDecisions);
+        await this.markDecisions(settings, directDecisions);
         this.carryOn();
       }
       if (fresh.length) {
@@ -1110,7 +1118,7 @@ function localDay(now: number, timeZone: string): string {
 
 export const SORT_SYSTEM = [
   "You sort the user's new email for Threadbear, the app they run AI agents in, in threads. For each email, decide what should happen, using the threads and the user's standing decisions below.",
-  '- wake: hibernating threads (marked HIBERNATING, with what they wait for — including project coordinators waiting on mail) whose wait this email is: the reply, delivery, approval or news they were waiting on, from that person or about that thing. Check every HIBERNATING line closely before deciding none match.',
+  '- wake: hibernating threads (marked HIBERNATING, with what they wait for) whose wait this email is: the reply, delivery, approval or news they were waiting on, from that person or about that thing. Check every HIBERNATING line closely before deciding none match.',
   "- start: open threads (not HIBERNATING) whose current work this email directly answers or moves on, so the thread's agent should pick it up now: a reply from the person or service the thread wrote to or is dealing with, or the result, approval or news its work is waiting for. For a thread WAITING ON USER, only when the email answers that question. Rare: when unsure, use tell.",
   "- tell: open threads whose work this email is about, less directly (the same person, project, order, app or service), so the thread's agent should know it on its next turn. Not threads that only share a broad topic. A thread in start doesn't need tell too.",
   "- act: only when one of the standing decisions clearly says what to do with an email like this without asking the user. Quote that decision word for word in decision. Give the thread it belongs in if one is listed, or null. Never for sending messages to people, posting, paying, buying, deleting or changing accounts, unless the decision itself says to do exactly that without asking.",
@@ -1121,7 +1129,7 @@ export const SORT_SYSTEM = [
   'Reply with JSON only, no prose and no code fence: {"emails": [{"id": "<email id>", "wake": ["<thread id>"], "start": ["<thread id>"], "tell": ["<thread id>"], "act": {"what": "what to do, in a few words", "decision": "the decision, quoted", "thread": "<thread id> or null"} or null, "pile": "suggested action, or null", "why": "a few words"}]}. Thread ids are the 8-character ids given.',
 ].join('\n\n');
 
-function sortPrompt(batch: Email[], threads: MailThread[], decisions: string, now: number, timeZone: string, hasDigest = true): string {
+export function sortPrompt(batch: Email[], threads: MailThread[], decisions: string, now: number, timeZone: string, hasDigest = true): string {
   const parts: string[] = [`Now: ${new Date(now).toLocaleString('en-GB', { timeZone, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })} (${timeZone})`];
   const lines = threads.map((t) => {
     const state = t.working ? ' WORKING |' : t.waiting ? ` WAITING ON USER: ${cutSafely(t.waiting.replace(/\s+/g, ' '), 160)} |` : '';

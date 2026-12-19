@@ -13,7 +13,7 @@ import path from 'node:path';
 import { EFFORT_LEVELS, isEffortLevel, type Account, type EffortLevel, type ImageRef, type ModelChoice, type PermissionMode, type Question } from '../../protocol.ts';
 import { wrapStdioWithCwd, type RunnerMcpServer } from '../../agent-plugins.ts';
 import type { Logger } from '../../log.ts';
-import { descendantStartedSince, followUpKillDue, hasExited, killGroup, type ProcessRegistry } from '../../proc.ts';
+import { cliBinaryKey, descendantStartedSince, followUpKillDue, hasExited, killGroup, type ProcessRegistry } from '../../proc.ts';
 import { IS_WINDOWS, isLocalPath } from '../../platform.ts';
 import { cardInput, displayPath, tooLongForCard, truncateInput } from '../../tools.ts';
 import { agentPaths, codeWriteNote, inPatchFolder, PATCH_FOLDER_REFUSED, physicalPath, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
@@ -25,13 +25,14 @@ import { firstLineSafely } from '../../safe-cut.ts';
 import type { SlashCommand } from '../../slash-commands.ts';
 import { cliEnv } from '../claude/adapter.ts';
 import { commandRule, ruleMayCover, shellWords } from '../codex/approvals.ts';
+import { targetsBound } from '../../command-targets.ts';
 import { toolGuidance, type ToolDefinition } from '../codex/tools.ts';
 import { fileContext, truncateResultText, type NormalizerContext } from '../context.ts';
 import { formContent, formQuestions, type FormSchema } from '../elicitation.ts';
-import { acpCoordinatorTool, archiveReadTool, HELPER_REPORT, isHelperQuestionTool, threadbearToolName } from '../../coordinator-policy.ts';
+import { archiveReadTool } from '../../agent-archive.ts';
 import type { Reachable } from '../../net-probe.ts';
 import type { AdapterOutput, AgentAdapter, AgentSession, BackgroundTask, QuestionAnswer, SessionSink, StartSessionOptions, SubagentUpdate, ToolApprovalAnswer, TurnResult, UserInput } from '../types.ts';
-import { SessionNetworkError, SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
+import { MODEL_LIST_REFRESH_MS, SessionNetworkError, SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
 import { antigravityMcpSchemaDir, newConfigScan, readScannedConfig, type AcpAgent, type ConfigScan } from './agents.ts';
 import { agyPlan, isAgyAuthError } from './agy-usage.ts';
 import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, USAGE_LIMIT_REPLY_MAX, usageLimitReply, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
@@ -156,7 +157,8 @@ export type AcpAdapterDeps = {
   dataDir?: string;
   // Extra MCP servers for every session, for an agent that takes them
   // (AcpAgent.takesMcpServers): Agent Archive and trusted Agent Plugins.
-  mcpServers?: (opts?: { coordinator?: boolean }) => Record<string, { command: string; args: string[] } | RunnerMcpServer>;
+  replaceGateway?: (url: string) => boolean;
+  mcpServers?: (opts?: { threadId?: string; provider?: string }) => Record<string, { command: string; args: string[] } | RunnerMcpServer>;
   // Test overrides for background liveness polling and unsolicited turn settle windows.
   shellPidAlive?: (pid: number) => boolean;
   probeSubagents?: (ids: string[]) => OpencodeSubagentProbe;
@@ -333,6 +335,9 @@ export class AcpAdapter implements AgentAdapter {
   readonly limitsPollMs?: number;
   private deps: AcpAdapterDeps;
   private lastPlan?: string;
+  // Retry only unfinished checks. A changed list or the next hourly
+  // sweep starts a fresh pass even if one model never answers.
+  private effortRetries = new Map<string, { since: number; ids: Set<string> }>();
 
   constructor(deps: AcpAdapterDeps) {
     this.deps = deps;
@@ -364,13 +369,7 @@ export class AcpAdapter implements AgentAdapter {
   // The install and the file's identity: `agy` updates itself in place.
   binaryKey(): string | undefined {
     const bin = this.deps.binary();
-    if (!bin) return undefined;
-    try {
-      const st = fs.statSync(bin);
-      return `${bin}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-    } catch {
-      return bin;
-    }
+    return bin ? cliBinaryKey(bin) : undefined;
   }
 
   private binary(): string {
@@ -393,7 +392,7 @@ export class AcpAdapter implements AgentAdapter {
   // folder of temp means it's in nobody's way, and it's closed where the
   // agent can. For an agent that only reports thought_level for the active
   // model (OpenCode 2), switches through each model to read its effortLevels.
-  async models(account: Account, signal?: AbortSignal): Promise<ModelChoice[]> {
+  async models(account: Account, signal?: AbortSignal, onChoices?: (choices: ModelChoice[], pendingEfforts: ReadonlySet<string>) => void): Promise<ModelChoice[]> {
     return this.shortLived(
       account,
       `models:${account.id}`,
@@ -411,25 +410,56 @@ export class AcpAdapter implements AgentAdapter {
         if (!hasThought && !this.deps.agent.probesModelEfforts) return choices;
         const active = typeof modelOpt.currentValue === 'string' ? modelOpt.currentValue : undefined;
         const probed = new Map<string, { levels: EffortLevel[]; defaultEffort?: EffortLevel }>();
-        const note = (id: string, opts: ConfigOption[] | null | undefined) => {
-          const tl = thoughtLevelInfo(opts);
-          if (tl?.levels.length) probed.set(id, { levels: tl.levels, ...(tl.defaultEffort ? { defaultEffort: tl.defaultEffort } : {}) });
-        };
-        if (active) note(active, r.configOptions);
-        for (const c of choices) {
-          if (c.id === active) continue;
-          try {
-            const next = await p.request<SessionResult>('session/set_config_option', { sessionId: r.sessionId, configId: modelOpt.id, value: c.id }, MODEL_PROBE_MS);
-            note(c.id, next?.configOptions);
-          } catch (e) {
-            if (e instanceof AcpExitedError || (e instanceof AcpRpcError && e.code === -32601)) break;
+        // Keep known levels until a successful read replaces them. A new
+        // list can rename or remove models, so take only efforts by id.
+        if (this.provider === 'opencode') {
+          for (const c of account.models ?? []) {
+            if (c.effortLevels?.length) probed.set(c.id, { levels: c.effortLevels, defaultEffort: c.defaultEffort });
           }
         }
-        if (!probed.size) return choices;
-        return choices.map((c) => {
+        const retry = this.effortRetries.get(account.id);
+        const resume = retry && Date.now() - retry.since < MODEL_LIST_REFRESH_MS &&
+          choices.length === account.models?.length && choices.every((c, i) => c.id === account.models?.[i].id);
+        const unchecked = new Set(resume ? retry.ids : choices.map((c) => c.id));
+        const note = (id: string, opts: ConfigOption[] | null | undefined) => {
+          if (!Array.isArray(opts)) return;
+          unchecked.delete(id);
+          const tl = thoughtLevelInfo(opts);
+          if (tl?.levels.length) probed.set(id, tl);
+          else probed.delete(id);
+        };
+        const withEfforts = () => choices.map((c) => {
           const e = probed.get(c.id);
           return e ? { ...c, effortLevels: e.levels, ...(e.defaultEffort ? { defaultEffort: e.defaultEffort } : {}) } : c;
         });
+        if (active) note(active, r.configOptions);
+        if (this.provider === 'opencode') onChoices?.(withEfforts(), new Set(unchecked));
+        const remaining = [...unchecked];
+        for (const id of remaining) {
+          try {
+            const next = await p.request<SessionResult>('session/set_config_option', { sessionId: r.sessionId, configId: modelOpt.id, value: id }, MODEL_PROBE_MS);
+            note(id, next?.configOptions);
+          } catch (e) {
+            if (e instanceof AcpExitedError) {
+              // If even the first model causes an exit, try it last next time.
+              if (id === remaining[0]) {
+                unchecked.delete(id);
+                unchecked.add(id);
+              }
+              break;
+            }
+            if (e instanceof AcpRpcError && e.code === -32601) break;
+          }
+        }
+        if (this.provider === 'opencode' && !signal?.aborted) {
+          if (unchecked.size) this.effortRetries.set(account.id, { since: resume ? retry.since : Date.now(), ids: unchecked });
+          else this.effortRetries.delete(account.id);
+        }
+        // Closing the temporary session can take seconds. Publish what
+        // we learned before cleanup, even when the CLI exited mid-list.
+        const result = withEfforts();
+        if (this.provider === 'opencode') onChoices?.(result, unchecked);
+        return result;
       },
       { deadlineMs: MODELS_DEADLINE_MS, signal },
     );
@@ -773,7 +803,7 @@ export class AcpSession implements AgentSession {
   // reviews, 20 Nov 2026). Kept for the session's life: a call can ask after
   // its turn.
   private callFrames = new Map<string, {
-    mcp: boolean; confirmedMcp?: Set<string>; markedNative?: boolean; grokUseTool?: boolean; scopedInput?: Record<string, unknown>;
+    mcp: boolean;
     ids: Set<string>; names: Set<string>; acting: number; named: Map<string, number>; agyCalls?: number;
     inputs: Record<string, unknown>[]; kinds: Set<string>; paths: Set<string>;
     diffs: Record<string, unknown>[]; otherContent: unknown[]; last?: string;
@@ -783,6 +813,8 @@ export class AcpSession implements AgentSession {
   // anything in a turn (Grok's guard), and whether it has been this turn.
   private guard?: string;
   private guardSeen = false;
+  // Grok processes task results as prompts of its own between our requests.
+  private grokTask?: { promptId: string; done: Promise<void>; finish: () => void };
   // Whether the agent trusted the folder when this process started (Grok).
   private trusted = false;
   // The program this session runs, for a refusal that depends on its version.
@@ -913,8 +945,7 @@ export class AcpSession implements AgentSession {
     // agent plugin changed since it was trusted (agent-plugins.ts). Read
     // again below for the session, as the owner may have turned one off
     // while the agent initialized.
-    const coordinator = opts.coordinator?.role === 'coordinator';
-    deps.mcpServers?.({ coordinator });
+    deps.mcpServers?.();
     this.init = await this.proc.start(initializeTimeoutMs);
     if (this.state !== 'starting') return void (await this.proc.close());
     if (!deps.agent.identifies(this.init)) {
@@ -957,20 +988,21 @@ export class AcpSession implements AgentSession {
             this.ownResults.set(name, list);
           }
         },
-        ...(opts.coordinator
-          ? {
-              checkCoordinator: (fullName: string, args: Record<string, unknown>) =>
-                opts.coordinator!.checkTool({ name: fullName, input: args, agentId: opts.coordinator!.role === 'helper' ? opts.threadId : undefined }),
-            }
-          : {}),
       });
       const url = await this.mcp.listen();
       mcpServers = [{ type: 'http', name: 'threadbear', url, headers: [{ name: 'Authorization', value: `Bearer ${this.mcp.token}` }] }];
       this.ownTools = new Set(defs.map((d) => `threadbear__${d.name}`));
       this.ownShadowed = configFiles().some((f) => configShadowsServer(f, 'threadbear', scan));
     }
-    if (deps.agent.takesMcpServers) {
-      for (const [name, s] of Object.entries(deps.mcpServers?.({ coordinator }) ?? {})) {
+    if (deps.agent.takesMcpServers || deps.agent.provider === 'cursor') {
+      for (const [name, s] of Object.entries(deps.mcpServers?.({ threadId: opts.threadId, provider: deps.agent.provider }) ?? {})) {
+        if (!deps.agent.takesMcpServers && (name !== 'threadbear_shared' || !('url' in s) || s.kind !== 'http')) continue;
+        // Grok has no per-session switch for a configured server. Keep
+        // that client and its host policy until its owner removes it.
+        if (name === 'threadbear_shared' && deps.agent.provider === 'grok' && deps.replaceGateway) {
+          const url = grokGateway(configFiles(), scan);
+          if (url && deps.replaceGateway(url)) continue;
+        }
         // The agent's own config names a server the same: that one could
         // answer instead, so ours isn't added, nor its calls trusted.
         // The same check as threadbear's: escapes read, and one it can't
@@ -1020,8 +1052,7 @@ export class AcpSession implements AgentSession {
     this.noteOptions(res);
     this.ownEfforts = modelEfforts(res.models, res.configOptions, !opts.resume);
     if (!opts.resume) {
-      const isHelper = opts.coordinator?.role === 'helper';
-      this.preamble = [!isHelper && defs.length ? toolGuidance(defs) : '', !isHelper && defs.length ? (deps.extraGuidance?.() ?? '') : '', deps.agent.folderNote?.(opts.cwd) ?? '', opts.instructions ?? ''].filter(Boolean).join('\n\n') || undefined;
+      this.preamble = [defs.length ? toolGuidance(defs) : '', defs.length ? (deps.extraGuidance?.() ?? '') : '', deps.agent.folderNote?.(opts.cwd) ?? '', opts.instructions ?? ''].filter(Boolean).join('\n\n') || undefined;
     }
     await this.applyMode();
     if (!opts.resume) this.agentDefaultModel = this.modelNow();
@@ -1096,16 +1127,15 @@ export class AcpSession implements AgentSession {
   // Mode switches asked for and not yet settled (applyMode), for fullNow.
   private modesSettling = 0;
 
-  private effectiveMode(): PermissionMode {
-    // Cursor's agent mode runs edits without asking, so a Cursor coordinator
-    // stays in ask (read-only) mode even when the thread is in Full access.
-    if (this.opts.coordinator?.role === 'coordinator' && this.deps.agent.provider === 'cursor') return 'ask';
+  // Read through a call, so a check after an await sees a mode switched
+  // meanwhile rather than the one an earlier check narrowed it to.
+  private modeNow(): PermissionMode {
     return this.mode;
   }
 
   private async settleMode(): Promise<void> {
     for (let i = 0; i < 8; i++) {
-      const want = this.deps.agent.modeFor(this.effectiveMode());
+      const want = this.deps.agent.modeFor(this.mode);
       if (!want || want === this.currentMode) return;
       await this.setAgentMode(want);
     }
@@ -1122,11 +1152,11 @@ export class AcpSession implements AgentSession {
         this.currentMode = want;
       }
     } catch (e) {
-      if (this.effectiveMode() !== 'full') throw new Error(`Couldn't put ${providerName(this.deps.agent.provider)} in its ${want} mode, so this thread wasn't started (${(e as Error).message}).`);
+      if (this.mode !== 'full') throw new Error(`Couldn't put ${providerName(this.deps.agent.provider)} in its ${want} mode, so this thread wasn't started (${(e as Error).message}).`);
       this.deps.log.info('could not set the agent mode', { threadId: this.opts.threadId, want, error: String(e) });
       return;
     }
-    if (this.currentMode !== want && this.effectiveMode() !== 'full') throw new Error(`Couldn't put ${providerName(this.deps.agent.provider)} in its ${want} mode, so this thread wasn't started.`);
+    if (this.currentMode !== want && this.mode !== 'full') throw new Error(`Couldn't put ${providerName(this.deps.agent.provider)} in its ${want} mode, so this thread wasn't started.`);
   }
 
   private modeChain: Promise<unknown> = Promise.resolve();
@@ -1188,7 +1218,7 @@ export class AcpSession implements AgentSession {
 
   private notification(method: string, params: unknown): void {
     if (this.guard && !this.replaying && this.checkGuard(method, params)) return;
-    if (!this.replaying) this.noteFailure(method, params);
+    if (!this.replaying && !this.grokTask) this.noteFailure(method, params);
     if (method !== 'session/update' || !isPlainObject(params)) {
       if (!this.replaying && this.isTurnProgressNotification(method, params)) {
         this.watch.send({ kind: 'progress', ...(method === 'opencode/retry' || method === 'opencode/compaction' ? {} : { aside: true as const }) });
@@ -1352,7 +1382,7 @@ export class AcpSession implements AgentSession {
     };
     const frames = this.callFrames.get(tool.id);
     if (frames) {
-      if (frames.mcp || frames.grokUseTool || frames.ids.size > 0 || (frames.confirmedMcp?.size ?? 0) > 0) return false;
+      if (frames.mcp || frames.ids.size > 0) return false;
       for (const k of frames.kinds) {
         if (!LOCAL_FAST_TOOL_KINDS.has(k)) return false;
       }
@@ -1379,7 +1409,7 @@ export class AcpSession implements AgentSession {
       return childTitle && trimmed.startsWith(`${childTitle}: `) ? trimmed.slice(childTitle.length + 2).trim() : trimmed;
     };
     const frames = this.callFrames.get(tool.id);
-    if (frames && (frames.mcp || frames.grokUseTool || frames.ids.size > 0 || (frames.confirmedMcp?.size ?? 0) > 0)) return false;
+    if (frames && (frames.mcp || frames.ids.size > 0)) return false;
     const names = [tool.name, tool.title, ...(frames ? frames.names : [])];
     return names.some((n) => typeof n === 'string' && SUBAGENT_WRAPPER_TOOL_NAME.test(stripChild(n)));
   }
@@ -1390,7 +1420,7 @@ export class AcpSession implements AgentSession {
     if (tool.acpKind && tool.acpKind !== 'execute') return false;
     const frames = this.callFrames.get(tool.id);
     if (frames) {
-      if (frames.mcp || frames.grokUseTool || frames.ids.size > 0 || (frames.confirmedMcp?.size ?? 0) > 0) return false;
+      if (frames.mcp || frames.ids.size > 0) return false;
       for (const k of frames.kinds) if (k !== 'execute') return false;
     }
     const named = (ns: unknown[]): string[] => ns.flatMap((n) => {
@@ -1619,10 +1649,27 @@ export class AcpSession implements AgentSession {
   private checkGuard(method: string, params: unknown): boolean {
     if (!isPlainObject(params) || !isPlainObject(params.update)) return false;
     const u = params.update;
+    const grokNote = method.endsWith('x.ai/session_notification') && params.sessionId === this.sessionId;
+    if (grokNote && u.sessionUpdate === 'turn_completed' && this.grokTask && u.prompt_id === this.grokTask.promptId) {
+      this.emit(this.normalizer.flush());
+      this.guardSeen = false;
+      this.grokTask.finish();
+      this.grokTask = undefined;
+      return true; // A background error belongs to that task, too.
+    }
     if (method.endsWith('x.ai/session_notification') && u.sessionUpdate === 'hook_execution' && (u.event_name === 'user_prompt_submit' || u.event_name === 'pre_tool_use')) {
       const ran = Array.isArray(u.runs) && u.runs.some((r) => isPlainObject(r) && typeof r.name === 'string' && r.name.startsWith(`plugin/${this.guard}/`));
       if (ran) {
-        if (u.event_name === 'user_prompt_submit') this.guardSeen = true;
+        if (u.event_name === 'user_prompt_submit') {
+          this.guardSeen = true;
+          if (grokNote && typeof u.prompt_id === 'string' && u.prompt_id.startsWith('task-completed-')) {
+            if (this.grokTask?.promptId !== u.prompt_id) {
+              this.grokTask?.finish();
+              const { promise, resolve } = Promise.withResolvers<void>();
+              this.grokTask = { promptId: u.prompt_id, done: promise, finish: resolve };
+            }
+          }
+        }
         return false;
       }
       return this.guardMissing();
@@ -1649,9 +1696,6 @@ export class AcpSession implements AgentSession {
     const map = this.deps.agent.toolInput;
     const raw = u.rawInput;
     const input = map && isPlainObject(raw) ? map(raw, frames?.mcp ? { ...u, mcp: true } : u) : raw;
-    // ACP treats omission/null as no update. An explicit empty object is
-    // new input, so a helper question cannot reuse replaced arguments.
-    if (this.opts.coordinator && frames) frames.scopedInput = isPlainObject(input) ? input : {};
     return input === raw ? u : { ...u, rawInput: input };
   }
 
@@ -1722,7 +1766,7 @@ export class AcpSession implements AgentSession {
 
   // A frame named as `agy acp` names its MCP calls is one, whole wrapper or
   // not: one without is an unknown server's tool, never a native one (no
-  // read going ahead, no saved rule, no coordinator read). Every check
+  // read going ahead, no saved rule). Every check
   // below sees it as external, from here (noteFrame) and permission.
   private mcpByName(u: unknown): boolean {
     return this.deps.agent.provider === 'antigravity' && isPlainObject(u) && u.name === 'call_mcp_tool';
@@ -1745,18 +1789,6 @@ export class AcpSession implements AgentSession {
     if (id) f.ids.add(id);
     // A wrapper naming another tool than _meta.mcp: two ids, so no rule passes it.
     if (agyId) f.ids.add(agyId);
-    if (this.opts.coordinator) {
-      // Grok's input names the actual tool. Retain it even if the same
-      // frame also claims an MCP identity in _meta.
-      if (grokId) f.ids.add(grokId);
-      const mcpName = this.deps.agent.mcpToolName?.(u as AcpToolCall);
-      if (mcpName) (f.confirmedMcp ??= new Set<string>()).add(mcpName);
-      if (this.deps.agent.provider === 'antigravity' && isPlainObject(u._meta) && u._meta.is_mcp_tool_call === false) f.markedNative = true;
-      if (this.deps.agent.provider === 'grok') {
-        if (u.title === 'use_tool' || u.name === 'use_tool' || raw?.variant === 'UseTool') f.grokUseTool = true;
-        if (typeof raw?.variant === 'string' && raw.variant !== 'UseTool') f.markedNative = true;
-      }
-    }
     if (typeof u.name === 'string' && u.name) f.names.add(u.name);
     const acting =
       (raw !== undefined && Object.keys(raw).length > 0) ||
@@ -1965,7 +1997,7 @@ export class AcpSession implements AgentSession {
   }
 
   private answer(id: RequestId, options: PermissionOption[], allow: boolean, call?: string | { id: string; childId: string }, refusal?: string): void {
-    if (this.exposing.delete(String(id)) && allow && this.effectiveMode() !== 'full') this.exposeTurn();
+    if (this.exposing.delete(String(id)) && allow && this.mode !== 'full') this.exposeTurn();
     const kind = allow ? 'allow_once' : 'reject_once';
     const optionId = options.find((o) => o?.kind === kind)?.optionId;
     const accepted = allow && optionId !== undefined;
@@ -1995,88 +2027,16 @@ export class AcpSession implements AgentSession {
       frames.kinds.size <= 1 && ![...frames.kinds].some((k) => (!agyWrapped && k === 'execute') || writesFiles(k)));
   }
 
-  private matchesMcpName(name: string, mcpName: string): boolean {
-    if (name === mcpName || name === `mcp__${mcpName}`) return true;
-    // These spellings only corroborate an MCP identity already confirmed
-    // by the provider. They never establish one on their own.
-    if (this.deps.agent.provider === 'grok') return name === 'use_tool';
-    const separator = mcpName.indexOf('__');
-    if (this.deps.agent.provider !== 'antigravity' || separator < 0) return false;
-    if (name === 'call_mcp_tool') return true;
-    const server = mcpName.slice(0, separator);
-    const tool = mcpName.slice(separator + 2);
-    return name === tool || name === `${server}_${tool}` || name === `${server.replaceAll('-', '_')}_${tool}`;
-  }
-
   private async permission(id: RequestId, p: { toolCall?: AcpToolCall; options?: PermissionOption[] }, child?: OpencodeChildSession): Promise<void> {
     const options = Array.isArray(p.options) ? p.options : [];
     const frames = typeof p.toolCall?.toolCallId === 'string' && p.toolCall.toolCallId !== '' ? this.callFrames.get(p.toolCall.toolCallId) : undefined;
     const agyWrapped = this.deps.agent.provider === 'antigravity' && p.toolCall !== undefined ? antigravityMcpCall(p.toolCall) : undefined;
     const mcpCall = Boolean(frames?.mcp) || (p.toolCall !== undefined && (isMcpFrame(p.toolCall) || Boolean(agyWrapped) || this.mcpByName(p.toolCall)));
-    const coord = this.opts.coordinator;
-    const mcpName = coord ? frames?.confirmedMcp?.values().next().value : p.toolCall ? this.deps.agent.mcpToolName?.(p.toolCall) : undefined;
+    const mcpName = p.toolCall ? this.deps.agent.mcpToolName?.(p.toolCall) : undefined;
     const ownMcp = Boolean(mcpName && this.ownTools.has(mcpName) && !this.ownShadowed && this.sameMcpTool(mcpName, frames));
     const seen = child ? this.normalizer.noteChildCall(child.id, p.toolCall ?? {}, { asked: true }) : this.normalizer.noteCall(p.toolCall ?? {});
     const callId: string | { id: string; childId: string } = child ? { id: seen.id, childId: child.id } : seen.id;
     if (!child) this.emit(this.normalizer.flush());
-    if (coord) {
-      const unverifiable = 'The runner could not verify this coordinator operation.';
-      const next = coord.role === 'helper' ? HELPER_REPORT : 'Delegate implementation to a helper with the coordinator tool (startHelper).';
-      const inconsistent = `Its frames did not consistently identify the operation. ${next}`;
-      const toolName = frames?.names.values().next().value;
-      const mcpId = frames?.ids.values().next().value;
-      const readOnlyMcp = this.archiveRead(mcpName, frames);
-      // Even the permission request can be an id-only update. The earlier
-      // name, kind and provider-confirmed MCP identity still apply, provided
-      // every supplied value agrees.
-      const namesAgree = mcpName === undefined ? (frames?.names.size ?? 0) <= 1 :
-        Array.from(frames?.names ?? []).every((name) => this.matchesMcpName(name, mcpName));
-      if (!frames || !namesAgree || frames.kinds.has('') || frames.kinds.size > 1 || frames.ids.size > 1 || (frames.confirmedMcp?.size ?? 0) > 1 ||
-          (mcpName !== undefined && mcpId !== mcpName) || ((mcpCall || mcpName !== undefined) && frames.markedNative) ||
-          (coord.role === 'coordinator' && frames.diffs.length > 0)) {
-        return this.answer(id, options, false, callId, `Threadbear blocked this tool call. ${inconsistent}`);
-      }
-      const kind = frames.kinds.values().next().value;
-      // An unconfirmed external identity can't grant a scope exception,
-      // but a helper may still use external tools within its ordinary mode.
-      const external = mcpCall || mcpId !== undefined || Boolean(frames.grokUseTool);
-      const unverifiedThreadbear = mcpId !== undefined && threadbearToolName(mcpId) !== undefined && !ownMcp;
-      const input = frames.scopedInput ?? {};
-      const rawArgs =
-        frames.grokUseTool && mcpName !== undefined && input.tool_name === mcpName && isPlainObject(input.tool_input)
-          ? input.tool_input
-          : this.deps.agent.provider === 'antigravity' && frames.names.size === 1 && frames.names.has('call_mcp_tool') && mcpName !== undefined
-            ? (isPlainObject(input.Arguments) ? input.Arguments : {})
-            : input;
-      const policy = acpCoordinatorTool({ role: coord.role, kind, name: toolName, mcpName, external, readOnlyMcp });
-      // Antigravity can report websearch as `other`. Its name only explains
-      // the refusal. Neither the name nor the query proves it is read-only.
-      const unclassifiedSearch = coord.role === 'coordinator' && this.deps.agent.provider === 'antigravity' && !external &&
-        (seen.name ?? seen.title) === 'websearch' && (kind === 'other' || kind === undefined);
-      const policyReason = policy.reason && unclassifiedSearch
-        ? 'Threadbear could not verify this web search as read-only. Delegate the lookup to a helper with the coordinator tool (startHelper).'
-        : policy.reason;
-      const checkName = mcpName ? `mcp__${mcpName}` : (toolName ?? kind ?? 'tool');
-      let gateRefusal: string | undefined;
-      try {
-        gateRefusal = coord.checkTool({ name: checkName, input: rawArgs, agentId: coord.role === 'helper' ? this.opts.threadId : undefined });
-      } catch {
-        gateRefusal = unverifiable;
-      }
-      if (!gateRefusal && !external && coord.role === 'helper' && (kind === undefined || kind === 'other') && toolName && isHelperQuestionTool(toolName)) {
-        const rawQs = Array.isArray(rawArgs.questions) ? rawArgs.questions : [];
-        const qs: Question[] = rawQs
-          .filter((q): q is Record<string, unknown> => isPlainObject(q) && typeof q.question === 'string')
-          .map((q) => ({ question: String(q.question), header: typeof q.header === 'string' ? q.header : 'Helper question', options: Array.isArray(q.options) ? q.options.filter((o): o is { label: string; description?: string } => isPlainObject(o) && typeof o.label === 'string') : [], multiSelect: Boolean(q.multiSelect ?? q.is_multi_select) }));
-        if (qs.length) coord.helperQuestion?.(this.opts.threadId, qs);
-      }
-      const refused = gateRefusal ?? policyReason ?? (unverifiedThreadbear ? inconsistent : undefined);
-      if (refused) {
-        // ACP has no reason field for a rejected permission. Keep the
-        // reason on our row even if the agent calls it a user decision.
-        return this.answer(id, options, false, callId, `Threadbear blocked this tool call. ${refused}`);
-      }
-    }
     // Read at the moment it's asked, not when the turn began.
     if (this.mode === 'full') return this.answer(id, options, true, callId);
     // Agent Archive only reads, so its tools go ahead in any mode.
@@ -2194,7 +2154,16 @@ export class AcpSession implements AgentSession {
     // and its card shows the lot (Gemini's tenth review, 20 Nov 2026). A tool
     // name doesn't change what a command runs.
     const saysMore = checkPaths.length > 0;
-    const rule = exact && consistent && !saysMore && argv?.length && ruleMayCover(argv) ? commandRule(argv, where) : null;
+    // And only while each of its words names what it reads as, links and
+    // all (targetsBound, Daybreak 252): checked each time, so a pull that
+    // puts a link on the way to one makes it ask again.
+    const textRule = exact && consistent && !saysMore && argv?.length && ruleMayCover(argv) ? commandRule(argv, where) : null;
+    const bound = textRule ? targetsBound(argv!, where) : 'unknown';
+    const rule = textRule && bound === 'bound' ? textRule : null;
+    // A saved rule with its words whose files have moved under it: the card
+    // that follows is Mike's alone, never Auto's reviewer, which sees only
+    // the same words.
+    const ruleHeld = Boolean(textRule && bound === 'link' && this.mode !== 'plan' && this.rules.has(textRule));
 
     const reqContent = Array.isArray(p.toolCall?.content) ? p.toolCall.content : [];
     const dedup = <T,>(items: T[]): T[] => {
@@ -2224,7 +2193,7 @@ export class AcpSession implements AgentSession {
     };
     const namesPatch = paths.some(inPatch) || spelled.some(inPatch);
     const externalNames = external && (namesPatch || /\.threadbear/i.test(JSON.stringify([input, frames?.inputs ?? [], frames?.diffs ?? [], reqContent]) ?? ''));
-    if (this.effectiveMode() !== 'full' && ((edits && namesPatch) || externalNames)) {
+    if (this.modeNow() !== 'full' && ((edits && namesPatch) || externalNames)) {
       return this.answer(id, options, false, callId, PATCH_FOLDER_REFUSED);
     }
     const allDiffs = dedup([...(frames?.diffs ?? []), ...reqContent.filter((c): c is Record<string, unknown> => isPlainObject(c) && c.type === 'diff')]);
@@ -2264,6 +2233,7 @@ export class AcpSession implements AgentSession {
     // A saved rule doesn't stand in for a file that runs as code, nor apply
     // in Plan first, where every change waits on Mike (Daybreak 232).
     if (!code && rule && this.mode !== 'plan' && this.rules.has(rule)) return this.answer(id, options, true, callId);
+    if (ruleHeld) this.sink.output({ kind: 'event', event: { type: 'system.note', text: `An Always allow rule covers "${firstLineSafely(command, 80, '…')}", but a file or folder it names is now a link (or has a second name), so it asks again.` } });
 
     const title = command
       ? firstLineSafely(command, 200, '…')
@@ -2380,6 +2350,7 @@ export class AcpSession implements AgentSession {
         return (this.inFolder(abs) && !hasExtraLinks(fileId(abs))) || isExplicitDiskPath(s);
       });
     const opaque =
+      ruleHeld ||
       relative ||
       ((reachesOut || readSearchReachesOut) && !readOnlyExplicitOutside) ||
       !consistent ||
@@ -2452,12 +2423,11 @@ export class AcpSession implements AgentSession {
     }
     this.watch.send({ kind: 'changed', ...(child ? { aside: true as const } : {}) });
     const allow = a.decision === 'allow' || a.decision === 'allowAlways';
-    // Full access already allows every non-coordinator tool call without
-    // asking (above), so a plain allow after switching to Full access does
-    // not fail on TOCTOU. allowAlways still checks so no persistent rule is
-    // saved for a changed path or folder, and coordinator calls still check
-    // for mutated frames.
-    const fullAllow = this.effectiveMode() === 'full' && !coord && a.decision === 'allow';
+    // Full access already allows every tool call without asking (above), so
+    // a plain allow after switching to Full access does not fail on TOCTOU.
+    // allowAlways still checks so no persistent rule is saved for a changed
+    // path or folder.
+    const fullAllow = this.modeNow() === 'full' && a.decision === 'allow';
     const codeRaised = () => codePaths.length > 0 && codeRank(this.runsAsCode(codePaths)) > codeRank(codeBefore);
     if (allow && !fullAllow && ((frames && frameState(frames) !== asked) || (placePaths.length && placesNow() !== placed) || codeRaised())) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `"${firstLineSafely(title, 80, '…')}" changed while it waited for an answer (what it says, or where its files are), so it wasn't run. The agent can ask again.` } });
@@ -2467,6 +2437,12 @@ export class AcpSession implements AgentSession {
     // isn't where it would run now (Codex's second look, 10 Nov).
     if (allow && !fullAllow && !external && kind === 'execute' && (named.length ? JSON.stringify(resolve()) !== JSON.stringify(places) : realFolder(this.opts.cwd) !== baseReal)) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `The folder for "${firstLineSafely(command, 80, '…')}" changed while it waited for an answer, so it wasn't run. The agent can ask again.` } });
+      return this.answer(id, options, false, callId);
+    }
+    // A word that named a plain file when the card showed it and is a link
+    // now: what was allowed isn't what would run (Daybreak 252).
+    if (allow && !fullAllow && rule && targetsBound(argv!, where) !== 'bound') {
+      this.sink.output({ kind: 'event', event: { type: 'system.note', text: `A file or folder "${firstLineSafely(command, 80, '…')}" names changed while it waited for an answer, so it wasn't run. The agent can ask again.` } });
       return this.answer(id, options, false, callId);
     }
     if (a.decision === 'allowAlways' && !code && this.mode !== 'plan') {
@@ -2587,7 +2563,7 @@ export class AcpSession implements AgentSession {
   // switch that fails on Full is let go (setAgentMode): Full only once it's
   // in the mode Full calls for, with no switch still going (Session.fullNow).
   fullNow(): boolean {
-    if ((this.state !== 'turn' && this.state !== 'ready') || this.effectiveMode() !== 'full' || this.modesSettling > 0) return false;
+    if ((this.state !== 'turn' && this.state !== 'ready') || this.mode !== 'full' || this.modesSettling > 0) return false;
     const want = this.deps.agent.modeFor('full');
     return (['plan', 'ask', 'auto'] as const).every((m) => this.deps.agent.modeFor(m) === want) || want === this.currentMode;
   }
@@ -2615,11 +2591,6 @@ export class AcpSession implements AgentSession {
     if (this.preamble) {
       blocks.push({ type: 'text', text: this.preamble });
       this.preamble = undefined;
-    }
-    // ACP cannot tell the agent why a permission was refused. Explain the
-    // route before every turn, including in a resumed coordinator session.
-    if (this.deps.agent.provider === 'antigravity' && this.opts.coordinator?.role === 'coordinator') {
-      blocks.push({ type: 'text', text: 'For web search, delegate the lookup with the coordinator tool (startHelper) and ask the helper for source links. Antigravity can report web search without a read-only classification, so the runner may block it.' });
     }
     const canSee = this.init.agentCapabilities?.promptCapabilities?.image === true;
     const parts = placePictures(input.text, input.images);
@@ -2653,6 +2624,15 @@ export class AcpSession implements AgentSession {
         this.effortChanged = false;
         await this.applyEffort(this.effort);
       }
+      // Grok queues a prompt behind any task completion it is processing.
+      // Keep our message unread (and the task's hook intact) until then.
+      // The ordinary turn watch covers silence, approvals and Stop here too.
+      if (this.guard) await this.proc.drainReceivedLines();
+      while (this.grokTask && !turn.interrupted && this.turn === turn) {
+        this.watch.send({ kind: 'dispatch' });
+        await this.grokTask.done;
+      }
+      if (this.turn !== turn || this.state !== 'turn') return;
       // Stop pressed during the setup above: nothing has reached the model.
       if (turn.interrupted) throw new Error('Stopped');
       this.guardSeen = false;
@@ -2678,6 +2658,8 @@ export class AcpSession implements AgentSession {
       // so the adapter asks in one more prompt, in the same turn. Flush the
       // reply written so far and tell the runner first, so words from here are
       // dropped like any after end_turn and the reply already written stands.
+      if (this.guard && this.owesEndTurn(turn, r?.stopReason)) await this.proc.drainReceivedLines();
+      if (this.turn !== turn || this.state !== 'turn') return;
       if (this.owesEndTurn(turn, r?.stopReason)) {
         this.closeOpenMcpCalls('Stopped');
         this.emit(this.normalizer.closeOpen('Stopped'));
@@ -2751,14 +2733,13 @@ export class AcpSession implements AgentSession {
 
   // Whether a turn that just finished is sent back for end_turn: only one
   // that ended normally, in a session offered it, that didn't take one.
-  // Not in plan mode (the plan is the last text), nor for a coordinator's
-  // helper, nor when an unread message is queued as the next prompt, nor
+  // Not in plan mode (the plan is the last text), nor when an unread
+  // message is queued as the next prompt, nor
   // while OpenCode background shells or sub-agents are running or waking.
   private owesEndTurn(turn: Turn, stop: string | undefined): boolean {
-    if (turn.interrupted || turn.endTurnTaken || turn.unreadYield || turn.backgroundWork) return false;
+    if (turn.interrupted || turn.endTurnTaken || turn.unreadYield || turn.backgroundWork || this.grokTask) return false;
     if (turn.failure || turn.quota || this.mode === 'plan') return false;
     if (stop !== undefined && stop !== 'end_turn') return false;
-    if (this.opts.coordinator?.role === 'helper') return false;
     if (this.held.length > 0 || this.backgroundShells.size > 0 || this.backgroundSubagents.size > 0) return false;
     return this.ownTools.has('threadbear__end_turn');
   }
@@ -3508,6 +3489,8 @@ export class AcpSession implements AgentSession {
     this.endTurnWindow();
     if (this.exitedCalled) return;
     this.exitedCalled = true;
+    this.grokTask?.finish();
+    this.grokTask = undefined;
     // Never sent on, or stopped with the turn and not yet reported: saved
     // for the next message (SessionSink.exited).
     const unreceived = [...new Set([...this.unstarted(), ...(this.turn?.dropped ?? [])])];
@@ -3847,6 +3830,27 @@ function hasServerNameInJson(value: unknown, target: string, depth = 0): boolean
     if (hasServerNameInJson(v, target, depth + 1)) return true;
   }
   return false;
+}
+
+// Recognize the section written by the standalone installer. Check the
+// project first, and keep the shared tools on any uncertain match.
+export function grokGateway(files: string[], scan: ConfigScan = newConfigScan()): string | undefined {
+  for (const file of [...files].reverse()) {
+    const raw = readScannedConfig(file, scan);
+    if (raw === null) return;
+    if (!raw) continue;
+    const lines = raw.split('\n').map((s) => s.trim());
+    const start = lines.indexOf('[mcp_servers.connectors]');
+    if (start < 0) continue;
+    let url: string | undefined;
+    for (const line of lines.slice(start + 1)) {
+      if (line.startsWith('[')) break;
+      if (/^enabled\s*=\s*false\b/.test(line)) return;
+      url ??= line.match(/^url\s*=\s*"([^"]+)"$/)?.[1];
+    }
+    return url;
+  }
+  return undefined;
 }
 
 // Whether an agent's MCP config file defines (or might define) a server with

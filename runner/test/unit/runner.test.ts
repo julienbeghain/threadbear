@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
+import { nullLogger } from '../../src/log.ts';
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { makePng } from '../helpers/png.ts';
 import { AGENT_MESSAGE_PREFIX, RpcError, type ModelChoice } from '../../src/protocol.ts';
@@ -1163,6 +1164,29 @@ test("a model list that couldn't be read is read again a while later, and again 
   await tick();
   assert.equal(calls, 3, 'its install changed');
   assert.deepEqual(models(), [opus, sonnet]);
+});
+
+test("Antigravity refusing its sign-in on a locked Mac isn't a warning; unlocked it still is", async () => {
+  const agy = new FakeAdapter('antigravity');
+  const warned: string[] = [];
+  const told: string[] = [];
+  let locked = true;
+  agy.models = async () => {
+    throw Object.assign(new Error('Authentication required'), { name: 'AcpRpcError' });
+  };
+  const h = makeHarness(undefined, {}, {
+    adapters: { antigravity: agy },
+    accounts: new FakeAccounts([{ id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy' }]),
+    log: { ...nullLogger, warn: (m) => warned.push(m), info: (m) => told.push(m) },
+    screenLocked: async () => locked,
+  });
+  await h.runner.probeModels();
+  assert.deepEqual(warned, []);
+  assert.ok(told.some((m) => /model list/.test(m)));
+  locked = false;
+  h.clock.advance(MODEL_LIST_RETRY_MS);
+  await h.runner.probeModels();
+  assert.deepEqual(warned, ['could not read the model list']);
 });
 
 test("a login's model list is read again an hour on, so a model the lab adds turns up without a restart", async () => {
@@ -3117,10 +3141,90 @@ test('markSeen on an already-seen thread is a no-op and does not emit thread.upd
 
 
 
-test('opening the picker refreshes Codex in the background and shares recent reads', async () => {
+test('Persistent once follows one local Codex message, never a steering message or another provider', () => {
+  const accounts = new FakeAccounts(withCodex([{ id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] }]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = create(h, { accountId: 'codex-main', model: 'astra', effort: 'high', persistentOnce: true });
+  const s = h.codex.last;
+  assert.equal(s.sent[0].persistentOnce, true);
+  s.init();
+  assert.throws(() => h.runner.send(thread.id, 'steer', [], { persistentOnce: true }), /running/);
+  s.result('interrupted');
+  h.runner.send(thread.id, 'ordinary');
+  assert.equal(s.sent.at(-1)?.persistentOnce, undefined);
+  assert.equal(h.runner.get(thread.id).effort, 'high');
+  s.result();
+  h.runner.send(thread.id, 'one more', [], { persistentOnce: true });
+  assert.equal(s.sent.at(-1)?.persistentOnce, true);
+  const other = create(h, { persistentOnce: true });
+  assert.equal(h.adapter.last.sent[0].persistentOnce, undefined);
+  assert.ok(h.events(other.thread.id).some(e => e.type === 'system.note' && e.text.includes('Persistent')));
+});
+
+test('Persistent once checks the new default after clearing an explicit model', () => {
+  const accounts = new FakeAccounts(withCodex([
+    { id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] },
+    { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', title: 'Sol', effortLevels: ['high'] },
+  ]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = create(h, { accountId: 'codex-main', model: 'astra' });
+  const s = h.codex.last;
+  s.init(undefined, 'astra');
+  s.result();
+  h.runner.update({ threadId: thread.id, model: null });
+  h.runner.send(thread.id, 'ordinary', [], { persistentOnce: true });
+  assert.equal(s.sent.at(-1)?.persistentOnce, undefined);
+});
+
+test('Persistent once survives a fresh retry of the same message after a missing Codex session', async () => {
+  const accounts = new FakeAccounts(withCodex([{ id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] }]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = await folderGone(h, { accountId: 'codex-main', model: 'astra' }, h.codex);
+  h.runner.send(thread.id, 'keep checking', [], { persistentOnce: true });
+  await tick();
+  const resumed = h.codex.last;
+  assert.equal(resumed.sent[0].persistentOnce, true);
+  resumed.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  assert.notEqual(h.codex.last, resumed);
+  assert.equal(h.codex.last.sent[0].persistentOnce, true);
+});
+
+test('Send fast once follows only the requested turn and provider', () => {
+  const home = tmpDir();
+  const accounts = new FakeAccounts();
+  accounts.learn('claude-3', { models: [{ id: 'opus', model: 'claude-opus-5-5', title: 'Opus', supportsFastMode: true }] });
+  const h = makeHarness(home, {}, { accounts });
+  const { thread } = create(h, { model: 'opus', fastOnce: 'claude' });
+  const s = h.adapter.last;
+  assert.equal(s.sent[0].fastOnce, true);
+  s.init();
+  assert.throws(() => h.runner.send(thread.id, 'steer', [], { fastOnce: 'claude' }), /running/);
+  s.result('interrupted');
+  h.runner.send(thread.id, 'ordinary');
+  assert.equal(s.sent.at(-1)?.fastOnce, undefined);
+  s.result();
+  h.runner.send(thread.id, 'other billing', [], { fastOnce: 'codex' });
+  assert.equal(s.sent.at(-1)?.fastOnce, undefined);
+  assert.ok(h.events(thread.id).some(e => e.type === 'system.note' && e.text.includes('Fast')));
+  s.result();
+  h.runner.send(thread.id, 'fast again', [], { fastOnce: 'claude' });
+  assert.equal(s.sent.at(-1)?.fastOnce, true);
+});
+
+test('Send fast once cannot enable paid speed on a model without Fast', () => {
+  const accounts = new FakeAccounts();
+  accounts.learn('claude-3', { models: [{ id: 'opus', model: 'claude-opus-5-5', title: 'Opus' }] });
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  create(h, { model: 'opus', fastOnce: 'claude' });
+  assert.equal(h.adapter.last.sent[0].fastOnce, undefined);
+});
+
+test('opening the picker refreshes Claude and Codex in the background and shares recent reads', async () => {
   const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
   let reads = 0;
-  h.adapter.models = () => { throw new Error('unexpected Claude probe'); };
+  const claude: string[] = [];
+  h.adapter.models = async (a) => (claude.push(a.id), [{ id: 'opus', model: 'opus', title: 'Opus' }]);
   h.codex.models = async () => { reads++; return [{ id: 'new', title: 'New', model: 'new' }]; };
   h.runner.refreshPickerModels();
   h.runner.refreshPickerModels();
@@ -3136,4 +3240,74 @@ test('opening the picker refreshes Codex in the background and shares recent rea
   h.runner.refreshPickerModels();
   await tick();
   assert.equal(reads, 2);
+  assert.deepEqual(claude, ['claude-main', 'claude-3', 'claude-main', 'claude-3']);
+  assert.equal(h.runner.hello().accounts.find((a) => a.id === 'claude-3')?.models?.[0].id, 'opus');
+});
+
+test('OpenCode choices reach the picker while the same probe is still reading effort levels', async () => {
+  const opencode = new FakeAdapter('opencode');
+  const h = makeHarness(undefined, {}, {
+    adapters: { opencode },
+    accounts: new FakeAccounts([{ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '/tmp/open' }]),
+  });
+  // Another account update just went out, as happens during startup.
+  h.runner.learnAccount('opencode-main', { defaultModel: 'open/new' });
+  h.notes.length = 0;
+  const choice = { id: 'open/new', model: 'open/new', title: 'New' };
+  const levels = Promise.withResolvers<ModelChoice[]>();
+  const unchecked = new Set([choice.id, 'later']);
+  const later: ModelChoice = { id: 'later', model: 'later', title: 'Later', effortLevels: ['low'] };
+  let reads = 0;
+  opencode.models = async (_a, _signal, publish) => {
+    reads++;
+    publish?.([choice, later], new Set(unchecked));
+    const result = await levels.promise;
+    publish?.(result, unchecked);
+    return result;
+  };
+  h.runner.refreshPickerModels();
+  await tick();
+  const login = () => h.runner.hello().accounts[0];
+  assert.deepEqual(login().models?.[0], choice);
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'high').effort, 'high');
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'persistent').effort, undefined);
+  const updates = () => h.notes.filter((n) => n.method === 'accounts.updated');
+  assert.equal(updates().length, 1);
+  const sameProbe = h.runner.probeModels();
+  unchecked.delete(choice.id);
+  levels.resolve([{ ...choice, effortLevels: ['high'] }, later]);
+  await sameProbe;
+  assert.equal(reads, 1);
+  assert.equal(updates().length, 2);
+  assert.deepEqual(login().models?.[0].effortLevels, ['high']);
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'low').effort, undefined);
+  // The probe ended before checking the other model's cached options.
+  assert.equal(h.runner.checkSettings(login(), later.id, 'high').effort, 'high');
+});
+
+// Project coordinators were removed on 16 Dec 2026. What they left in the
+// data dir still loads: a coordinator's own thread as an ordinary one, with
+// the fields only they wrote ignored, and a hidden helper's not at all.
+test("threads left by project coordinators: the coordinator's is an ordinary thread, a hidden helper's stays on disk unloaded", () => {
+  const h = makeHarness();
+  const coordinator = h.runner.create({ text: 'Keep the project moving', accountId: 'claude-3' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const helper = h.runner.create({ text: 'Check pantry stock', accountId: 'claude-3' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  h.runner.flush();
+  const file = (id: string) => path.join(h.store.threadDir(id), 'thread.json');
+  const edit = (id: string, extra: Record<string, unknown>) => fs.writeFileSync(file(id), JSON.stringify({ ...JSON.parse(fs.readFileSync(file(id), 'utf8')), ...extra }));
+  edit(coordinator.id, { carriedFrom: 3, queue: [], coordinatorProjectId: 'p_pantry' });
+  edit(helper.id, { coordinatorHelperFor: 'p_pantry' });
+  fs.writeFileSync(path.join(h.home, 'coordinators.json'), '{"coordinators":[]}');
+  const back = h.restart();
+  assert.deepEqual(back.runner.list(['inbox', 'snoozed', 'archived']).map((t) => t.id), [coordinator.id]);
+  assert.equal('coordinatorProjectId' in back.runner.get(coordinator.id), false);
+  back.runner.send(coordinator.id, 'still there?');
+  assert.equal(back.adapter.last.sent.at(-1)!.text.endsWith('still there?'), true, 'it takes a message like any thread');
+  assert.throws(() => back.runner.get(helper.id));
+  assert.equal(JSON.parse(fs.readFileSync(file(helper.id), 'utf8')).coordinatorHelperFor, 'p_pantry', 'left as it was');
+  assert.equal(fs.readFileSync(path.join(h.home, 'coordinators.json'), 'utf8'), '{"coordinators":[]}', 'nothing reads or clears it');
 });

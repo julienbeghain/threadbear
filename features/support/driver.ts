@@ -9,6 +9,9 @@ export type Row = {
   expanded?: boolean;
   /** A schedule's or another thread's message, folded: the words its line shows. */
   gist?: string;
+  /** A system note on its own (rows/note.rs): its kind, whether it's a
+   * warning, the words on its pill and the facts its box lists. */
+  note?: { kind: string; warning: boolean; pill: string; facts: [string, string][] };
   seq?: number;
   turn?: string;
   inGroup?: boolean;
@@ -121,7 +124,7 @@ export type Dump = {
     /** The pick is one of the threads the librarian found. */
     pickedFound?: boolean;
     recent: string[];
-    /** Describing a thread to the librarian (experiment askBox). */
+    /** Describing a thread to the librarian. */
     librarian?: { on: boolean; state: 'quiet' | 'offer' | 'looking' | 'found' | 'failed'; found: { title: string; detail: string; brief?: string | null; sure: boolean }[] };
   } | null;
   /** The Move sheet while it's up. */
@@ -234,6 +237,7 @@ type PanelLines = { shown: boolean; docked?: boolean; lines: string[] };
 
 export interface Driver {
   readonly name: 'gpui';
+  getAppTempDir(): string;
   start(): Promise<void>;
   /** Runs one command and returns its result line. Throws if it failed. */
   do(cmd: Record<string, unknown>, timeoutSeconds?: number): Promise<string>;

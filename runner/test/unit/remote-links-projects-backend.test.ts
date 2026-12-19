@@ -307,3 +307,165 @@ test('heartbeat and phone:runners preserve folderKept on usagePools (API 130)', 
     { id: 'convex', folderKept: true },
   ]);
 });
+
+// docs/protocol/task-workspace.md, "The Tasks badge".
+test('the Tasks badge rides the heartbeat to phone:runners, only while Tasks is on', async () => {
+  const s = await setup();
+  const beat = { runnerId: LAPTOP, name: 'Laptop', version: '1', startedAt: new Date().toISOString(), draining: false, threadCount: 0 };
+  const badge = { count: 2, tone: 'red' as const };
+  const seen = async () => ((await call(s.ctx, phone.runners, { token: s.token })) as { runnerId: string; taskBadge?: unknown }[]).find((r) => r.runnerId === LAPTOP)?.taskBadge;
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: { ...beat, taskWorkspace: true, taskBadge: badge } });
+  assert.deepEqual(await seen(), badge);
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: { ...beat, taskWorkspace: true } });
+  assert.equal(await seen(), undefined);
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: { ...beat, taskBadge: badge } });
+  assert.equal(await seen(), undefined);
+  // A count that isn't a positive whole number is dropped, the heartbeat kept.
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: { ...beat, taskWorkspace: true, taskBadge: { count: 1.5, tone: 'amber' } } });
+  assert.equal(await seen(), undefined);
+});
+
+test('Tasks workspace captures with the Mac asleep and records changes exactly once, scoped to its runner', async () => {
+  const s = await setup();
+  const auth = { token: s.token, runnerId: LAPTOP };
+  const add = { ...auth, projectId: 'unfiled', projectIds: [], title: 'Pick a train', tags: ['Travel'] };
+  await assert.rejects(call(s.ctx, phone.createTask, add), /Tasks.*off/);
+  const beat = { runnerId: LAPTOP, name: 'Laptop', version: '1', startedAt: new Date().toISOString(), draining: false, threadCount: 0 };
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: { ...beat, taskWorkspace: true } });
+  const runner = s.rows('runners').find((r) => r.runnerId === LAPTOP)!;
+  await s.ctx.db.patch(runner._id, { lastSeenAt: 1 });
+  const runners = await call(s.ctx, phone.runners, { token: s.token });
+  assert.equal(runners.find((r: { runnerId: string }) => r.runnerId === LAPTOP).taskWorkspace, true);
+  const made = await call(s.ctx, phone.createTask, add);
+  assert.equal(made.list, 'Backlog');
+  assert.deepEqual(made.tags, ['Travel']);
+  assert.equal(s.rows('commands').length, 0);
+  assert.equal((await call(s.ctx, phone.allTasks, auth)).length, 1);
+  const linked = { ...add, projectId: 'p1', projectIds: ['p1', 'p2'] };
+  for (const id of linked.projectIds) await s.ctx.db.insert('projects', { runnerId: LAPTOP, ...project(id, id) });
+  const shared = await call(s.ctx, phone.createTask, linked);
+  assert.deepEqual((await call(s.ctx, phone.projectTasks, { ...auth, projectId: 'p2' })).map((t: { id: string }) => t.id), [shared.id]);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...add, tags: ['x'.repeat(41)] }), /tag/);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...linked, projectIds: ['p1', 'gone'] }), /project is gone/);
+  const info = { ...auth, taskId: made.id };
+  await call(s.ctx, phone.commentTask, { ...info, body: 'After the meeting' });
+  assert.equal(s.rows('commands').length, 0);
+  await call(s.ctx, phone.setTaskState, { ...info, rev: 1, state: 'done' });
+  assert.equal(await call(s.ctx, phone.setTaskState, { ...info, rev: 1, state: 'todo' }), null);
+  const read = async () => (await call(s.ctx, phone.taskActivity, info)).items as { kind: string; body: string }[];
+  assert.deepEqual((await read()).map((i) => i.kind), ['created', 'comment', 'updated']);
+  const fromRunner = { key: OWNER, runnerId: LAPTOP };
+  const activity = [{ id: 'update-one', taskId: made.id, threadId: 'thread1', kind: 'comment', body: 'This is done', by: 'agent', createdAt: new Date(Date.now() + 1000).toISOString() }];
+  const put = (baseRev: number) => call(s.ctx, sync.putProjectTasks, { ...fromRunner, tasks: [{ task: { ...made, state: 'done' }, baseRev, activity }] });
+  assert.ok((await put(1))[0].conflict);
+  assert.equal((await read()).length, 3);
+  await put(2);
+  await put(3);
+  assert.equal((await read()).length, 4);
+  assert.deepEqual((await call(s.ctx, sync.taskActivity, { ...fromRunner, threadId: 'thread1' })).items, activity);
+  await assert.rejects(call(s.ctx, sync.taskActivity, { ...fromRunner, key: MINI_KEY, taskId: made.id }));
+  await assert.rejects(call(s.ctx, phone.commentTask, { ...info, body: '  ' }));
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: beat });
+  assert.deepEqual(await call(s.ctx, phone.allTasks, auth), []);
+  await assert.rejects(call(s.ctx, phone.commentTask, { ...info, body: 'still off' }));
+});
+
+test('Save as task from a Done card (API 147): details kept, the thread on its runner marks the activity, not threadIds', async () => {
+  const s = await setup();
+  const auth = { token: s.token, runnerId: LAPTOP };
+  const beat = { runnerId: LAPTOP, name: 'Laptop', version: '1', startedAt: new Date().toISOString(), draining: false, threadCount: 0 };
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: { ...beat, taskWorkspace: true } });
+  await s.ctx.db.insert('projects', { runnerId: LAPTOP, ...project('p1', 'One') });
+  await call(s.ctx, sync.upsertThreads, { key: OWNER, threads: [thread('MINE', LAPTOP)] });
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('THEIRS', MINI)] });
+  const save = { ...auth, projectId: 'p1', projectIds: ['p1'], title: 'Install the build', details: '  Install the build on my phone, it is on wifi now  ', threadId: 'MINE' };
+  const made = (await call(s.ctx, phone.createTask, save)) as { id: string; details?: string; threadIds: string[]; list?: string; number: number };
+  assert.equal(made.details, 'Install the build on my phone, it is on wifi now');
+  assert.deepEqual(made.threadIds, [], 'the source thread stays unassigned, as on the desktop');
+  assert.equal(made.list, 'Backlog');
+  // The runner follows the table and gets the details with the row.
+  const theirs = (await call(s.ctx, sync.projectTasks, { key: OWNER, runnerId: LAPTOP })) as { id: string; details?: string }[];
+  assert.equal(theirs.find((t) => t.id === made.id)?.details, made.details);
+  const history = (await call(s.ctx, phone.taskActivity, { ...auth, taskId: made.id })).items as { kind: string; threadId?: string }[];
+  assert.deepEqual(history.map((i) => [i.kind, i.threadId]), [['created', 'MINE']]);
+  // Blank details are none, and old callers (no details, no thread) still work.
+  const plain = (await call(s.ctx, phone.createTask, { ...save, details: '   ', threadId: undefined })) as { details?: string };
+  assert.equal(plain.details, undefined);
+  const before = s.rows('projectTasks').length;
+  await assert.rejects(call(s.ctx, phone.createTask, { ...save, details: 'x'.repeat(2001) }), /2,000 characters/);
+  // Another runner's thread, or one that isn't there, is refused, and nothing is written.
+  await assert.rejects(call(s.ctx, phone.createTask, { ...save, threadId: 'THEIRS' }), /thread is gone/);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...save, threadId: 'NOPE' }), /thread is gone/);
+  assert.equal(s.rows('projectTasks').length, before);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...save, token: 'tbp_wrong' }), /token/);
+});
+
+// docs/protocol/projects.md, "Tasks": the phone's New task box (API 153).
+test("phone:createTask keeps autoFields as the row's autoFill for the runner, with the fields picked by hand", async () => {
+  const s = await setup();
+  const auth = { token: s.token, runnerId: LAPTOP };
+  const beat = { runnerId: LAPTOP, name: 'Laptop', version: '1', startedAt: new Date().toISOString(), draining: false, threadCount: 0 };
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: { ...beat, taskWorkspace: true } });
+  await s.ctx.db.insert('projects', { runnerId: LAPTOP, ...project('p1', 'One') });
+  const said = 'Call the bank about moving the mortgage payment date, by friday, it is urgent';
+  const add = { ...auth, projectId: 'unfiled', projectIds: [], title: 'Call the bank about moving the mortgage…', details: said };
+  const made = (await call(s.ctx, phone.createTask, { ...add, autoFields: ['title', 'tags', 'title', 'projects'], list: '  Up   next ', priority: 'high', due: '2026-12-24', kind: 'chore' })) as Record<string, unknown>;
+  assert.deepEqual(made.autoFill, ['title', 'tags', 'projects']);
+  assert.deepEqual([made.list, made.priority, made.due, made.kind], ['Up next', 'high', '2026-12-24', 'chore']);
+  // The runner hears the request with the row.
+  const theirs = (await call(s.ctx, sync.projectTasks, { key: OWNER, runnerId: LAPTOP })) as Record<string, unknown>[];
+  assert.deepEqual(theirs.find((t) => t.id === made.id)?.autoFill, ['title', 'tags', 'projects']);
+  // Without them, as before: Backlog, nothing to fill.
+  const plain = (await call(s.ctx, phone.createTask, add)) as Record<string, unknown>;
+  assert.equal(plain.list, 'Backlog');
+  assert.equal('autoFill' in plain, false);
+  assert.equal((await call(s.ctx, phone.createTask, { ...add, autoFields: [], list: ' ' })).autoFill, undefined);
+
+  const before = s.rows('projectTasks').length;
+  await assert.rejects(call(s.ctx, phone.createTask, { ...add, autoFields: ['title', 'colour'] }), /autoFields is a list of title, list/);
+  for (const due of ['2026-02-30', '24/12/2026', '2026-12-24T10:00:00Z']) await assert.rejects(call(s.ctx, phone.createTask, { ...add, due }), /YYYY-MM-DD/);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...add, list: 'x'.repeat(41) }), /list name/);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...add, priority: 'soon' }));
+  // Only on a capture, as tags.
+  await assert.rejects(call(s.ctx, phone.createTask, { ...auth, projectId: 'p1', title: 'Old style', autoFields: ['due'] }), /for Tasks/);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...auth, projectId: 'p1', title: 'Old style', priority: 'low' }), /for Tasks/);
+  assert.equal(s.rows('projectTasks').length, before, 'a refusal writes nothing');
+
+  // An older runner writes the row back as it heard it; a newer one without
+  // autoFill, which drops it.
+  const task = theirs.find((t) => t.id === made.id)!;
+  await call(s.ctx, sync.putProjectTasks, { key: OWNER, runnerId: LAPTOP, tasks: [{ task: { ...task, state: 'doing' }, baseRev: 1 }] });
+  assert.deepEqual(s.rows('projectTasks').find((t) => t.id === made.id)?.autoFill, ['title', 'tags', 'projects']);
+  const { autoFill: _a, ...dropped } = task;
+  await call(s.ctx, sync.putProjectTasks, { key: OWNER, runnerId: LAPTOP, tasks: [{ task: dropped, baseRev: 2 }] });
+  assert.equal('autoFill' in s.rows('projectTasks').find((t) => t.id === made.id)!, false);
+});
+
+test('Task history keeps older changes across batches and rejects a mismatched task or an oversized comment', async () => {
+  const s = await setup();
+  const auth = { key: MINI_KEY, runnerId: MINI };
+  const now = new Date().toISOString();
+  const task = { id: 't_example', number: 1, projectId: 'unfiled', projectIds: [], type: 'task', title: 'Check train times', state: 'todo', threadIds: [], order: 1, by: 'you', rev: 1, createdAt: now, updatedAt: now };
+  const item = { id: 'entry', taskId: task.id, kind: 'comment', body: 'Noon', by: 'agent', createdAt: now };
+  const put = (activity: typeof item[], baseRev?: number) => call(s.ctx, sync.putProjectTasks, { ...auth, tasks: [{ task, baseRev, activity }] });
+  await assert.rejects(put([{ ...item, taskId: 't_another' }]), /Invalid task activity/);
+  await assert.rejects(put([{ ...item, body: 'x'.repeat(2001) }]), /2,000/);
+  await assert.rejects(put(Array.from({ length: 21 }, () => item)), /20 changes/);
+  for (let batch = 0; batch < 11; batch++) {
+    const changes = Array.from({ length: 20 }, (_, i) => ({ ...item, id: 'entry-' + (batch * 20 + i) }));
+    assert.equal((await put(changes, batch || undefined))[0].rev, batch + 1);
+  }
+  const args = { ...auth, taskId: task.id };
+  const latest = await call(s.ctx, sync.taskActivity, args);
+  assert.equal(latest.items.length, 200);
+  assert.equal(latest.items[0].id, 'entry-20');
+  const earlier = await call(s.ctx, sync.taskActivity, { ...args, before: latest.before });
+  assert.equal(earlier.items.length, 20);
+  assert.equal(earlier.items[19].id, 'entry-19');
+  assert.equal(earlier.before, undefined);
+  const usage = s.rows('runnerStorage').find((row) => row.runnerId === MINI)!;
+  await s.ctx.db.patch(usage._id, { taskActivityBytes: 16 * 1024 * 1024 });
+  assert.equal((await put([item], 11))[0].full, true);
+  assert.equal(s.rows('projectTasks')[0].rev, 11);
+  assert.equal(s.rows('taskActivity').length, 220);
+});

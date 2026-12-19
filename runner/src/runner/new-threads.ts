@@ -47,6 +47,8 @@ function startCeiling(params: { origin?: MessageOrigin; startedBy?: ThreadStarte
 
 export const newThreadsPart = {
   create(this: Runner, params: {
+    persistentOnce?: true;
+    fastOnce?: 'claude' | 'codex';
     text: string;
     images?: ImageRef[];
     videos?: PhoneVideoInput[];
@@ -116,6 +118,7 @@ export const newThreadsPart = {
     const starters = [by?.threadId ?? (by?.kind === 'schedule' ? by.scheduledBy : undefined), ...(by?.kind === 'schedule' ? (by.editedBy ?? []) : [])];
     const outside = params.outside ?? starters.map((id) => (id ? this.threads.get(id)?.rec.outside?.source : undefined)).find(Boolean);
     const turnId = this.sendTo(st, params.text ?? '', params.images ?? [], {
+      fastOnce: params.fastOnce, persistentOnce: params.persistentOnce,
       origin: params.origin, wakeReason: params.wakeReason, scheduleId: params.scheduleId,
       ceiling: st.rec.scheduleStartCeiling,
       // Another Mac's thread's words, whatever line they start with (a
@@ -256,7 +259,6 @@ export const newThreadsPart = {
     creatorMode?: PermissionMode;
     fromThread?: true;
     detached?: boolean;
-    coordinatorHelperFor?: string;
     id?: string;
     keepPick?: boolean;
   }, warmId?: string, probed?: ReadonlySet<string>): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
@@ -282,7 +284,7 @@ export const newThreadsPart = {
     this.threads.set(rec.id, st);
     // What Mike picked last is what the next thread starts on, so a
     // schedule's own login or pool (a 9:00 standup's) doesn't move it.
-    if (params.keepPick || params.origin === 'schedule' || params.coordinatorHelperFor) {
+    if (params.keepPick || params.origin === 'schedule') {
       /* keep the last pick */
     } else if (!poolId) this.rememberAccount(account.id);
     else if (params.poolId !== undefined) this.rememberPool(poolId);
@@ -313,7 +315,6 @@ export const newThreadsPart = {
     creatorMode?: PermissionMode;
     fromThread?: true;
     detached?: boolean;
-    coordinatorHelperFor?: string;
     id?: string;
   }, ids?: { id: string; sessionId: string }, probed?: ReadonlySet<string>): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
     // A box runs one thread (docs/virtual-runners.md, decision 1): only that
@@ -358,7 +359,7 @@ export const newThreadsPart = {
     }
     accountId ??= this.defaultAccountId();
     const account = this.accounts.get(accountId);
-    if (!account) throw new RpcError(ErrorCode.accountNotFound, `No account called ${accountId}`);
+    if (!account) throw new RpcError(ErrorCode.accountNotFound, accountId === 'codex-main' ? this.formatLoginNotice(accountId, 'codex') : `No account called ${accountId}`);
     const fallbackModel = usesFallback ? this.scheduleFallbackModel(account, this.clock.now()) : undefined;
     if (usesFallback) model = fallbackModel ?? undefined;
     this.checkProvider(account);
@@ -394,7 +395,6 @@ export const newThreadsPart = {
       lastTurnCompletedSeq: 0,
       queue: [],
       pendingApprovals: [],
-      ...(params.coordinatorHelperFor ? { coordinatorHelperFor: params.coordinatorHelperFor } : {}),
     };
     const selectedModel = usesFallback ? model : model || this.defaultModelFor(account.provider);
     const checked = this.checkSettings(account, selectedModel, params.effort ?? this.defaultEffortFor(account.provider));
@@ -458,12 +458,15 @@ export const newThreadsPart = {
     if (effort) {
       const row = modelRow(account, model ?? account.defaultModel);
       const noUltra = providerInfo(provider).effort === 'claude';
+      // Until OpenCode checks this model, let the session's own options
+      // decide. A sibling's levels say nothing about an unchecked model.
+      const pending = row && this.pendingEfforts.get(account.id)?.has(row.id);
       const hasEffortList = Boolean(account.models?.some((m) => m.effortLevels?.length));
       // Persistent mode only where the model's own list says so: it can
       // run a turn for hours, so it's never assumed for a model whose list
       // hasn't loaded or that lists no levels.
       const offered = (e: EffortLevel) =>
-        e === PERSISTENT_EFFORT ? row?.effortLevels?.includes(e) === true : !(noUltra && e === 'ultra') && (row?.effortLevels ? row.effortLevels.includes(e) : !(row && hasEffortList));
+        e === PERSISTENT_EFFORT ? row?.effortLevels?.includes(e) === true : !(noUltra && e === 'ultra') && (pending || (row?.effortLevels ? row.effortLevels.includes(e) : !(row && hasEffortList)));
       if (!offered(effort)) {
         const fallback = this.defaultEffortFor(provider);
         const next = fallback && fallback !== effort && offered(fallback) ? fallback : undefined;

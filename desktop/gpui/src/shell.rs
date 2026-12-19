@@ -54,13 +54,14 @@ const SAVE_THROTTLE_MS: i64 = 300;
 pub(crate) enum SidebarMode {
     #[default]
     Inbox,
+    Tasks,
     Scheduled,
     Projects,
     Librarian,
     /// The Recipes view (recipes.rs).
     Recipes,
     /// The Live pages page (live_pages_list.rs), while the runner keeps the
-    /// list (experiment livePagesList).
+    /// list.
     LivePages,
 }
 
@@ -68,6 +69,7 @@ impl SidebarMode {
     pub(crate) fn name(self) -> &'static str {
         match self {
             SidebarMode::Inbox => "inbox",
+            SidebarMode::Tasks => "tasks",
             SidebarMode::Scheduled => "scheduled",
             SidebarMode::Projects => "projects",
             SidebarMode::Librarian => "librarian",
@@ -80,6 +82,7 @@ impl SidebarMode {
     /// Inbox for one this build doesn't know.
     pub(crate) fn from_name(name: &str) -> SidebarMode {
         match name {
+            "tasks" => SidebarMode::Tasks,
             "scheduled" => SidebarMode::Scheduled,
             "projects" => SidebarMode::Projects,
             "librarian" => SidebarMode::Librarian,
@@ -438,6 +441,7 @@ actions!(
     threadbear,
     [
         NewThread,
+        NewTask,
         NewTab,
         ArchiveThread,
         PickHibernateTime,
@@ -535,6 +539,7 @@ macro_rules! commands {
 
 commands!(
     (NewThread, NewThread, Some(ShortcutCommand::NewThread)),
+    (NewTask, NewTask, Some(ShortcutCommand::NewTask)),
     (NewTab, NewTab, Some(ShortcutCommand::NewTab)),
     (Archive, ArchiveThread, Some(ShortcutCommand::Archive)),
     (
@@ -767,6 +772,7 @@ impl Threadbear {
             SidebarMode::Projects => "Projects".into(),
             SidebarMode::Librarian => "Librarian".into(),
             SidebarMode::Recipes => "Recipes".into(),
+            SidebarMode::Tasks => "Tasks".into(),
             SidebarMode::LivePages => threadbear_core::live_pages::TITLE.into(),
             SidebarMode::Scheduled => "Scheduled".into(),
             SidebarMode::Inbox => match self.open_thread() {
@@ -833,13 +839,8 @@ impl Threadbear {
         if !Self::is_pane_section(panel) {
             return true;
         }
-        // An ordinary project page has only its folders' panels. A
-        // coordinator home has a real thread and its living Highlights.
-        let project_page = self.projects.open.is_some()
-            && self
-                .open_project()
-                .and_then(|p| self.coordinator_for_project(&p.id))
-                .is_none();
+        // A project page has only its folders' panels.
+        let project_page = self.projects.open.is_some();
         let Some(thread) = self.pane_thread() else {
             return !project_page;
         };
@@ -1206,6 +1207,7 @@ impl Threadbear {
     ) {
         match command {
             Command::NewThread => self.new_thread(cx),
+            Command::NewTask => self.open_task_capture(window, cx),
             Command::NewTab => self.new_tab(cx),
             // These act on the thread being typed in: one in a panel of its
             // own while its box has the focus, else the main panel's (23 Nov
@@ -1252,6 +1254,10 @@ impl Threadbear {
             Command::Forward => self.go_forward(window, cx),
             Command::NextInboxThread => self.next_inbox_thread(window, cx),
             Command::FocusMessageBox => {
+                if self.pane.is_none() {
+                    self.new_thread.reveal_caret = true;
+                    cx.notify();
+                }
                 if let Some(composer) = self.composer(cx) {
                     composer.update(cx, |c, cx| c.focus(window, cx));
                     crate::web_panels::keyboard_to_app(window);
@@ -1269,8 +1275,8 @@ impl Threadbear {
             | Command::ShowLivePages
             | Command::ShowHibernating
             | Command::ShowArchived => {
-                // Its key and menu item do nothing while the runner keeps
-                // no list (experiment livePagesList off).
+                // Its key and menu item do nothing when the runner keeps no
+                // list (for example a box runner or an older runner).
                 if matches!(command, Command::ShowLivePages) && !self.live_pages.on {
                     return;
                 }
@@ -1310,7 +1316,11 @@ impl Threadbear {
                     .map(|pane| pane.read(cx).composer.clone())
                     .or_else(|| self.composer(cx));
                 if let Some(composer) = composer {
-                    composer.update(cx, |c, cx| c.attach_images(window, cx));
+                    // The picker reads this app's SVG preference. Let the
+                    // command release its mutable borrow of Threadbear first.
+                    window.defer(cx, move |window, cx| {
+                        composer.update(cx, |c, cx| c.attach_images(window, cx));
+                    });
                 }
             }
             Command::ToggleFrameRate => self.toggle_frame_rate(window, cx),
@@ -1341,7 +1351,7 @@ impl Threadbear {
             Command::HideOthers => cx.hide_other_apps(),
             Command::ShowAll => cx.unhide_other_apps(),
             Command::Minimize => window.minimize_window(),
-            Command::Zoom => window.zoom_window(),
+            Command::Zoom => threadbear_dock::platform::toggle_zoom(window, cx),
             Command::BringAllToFront => crate::window_menu::bring_all_to_front(cx),
             Command::Close => crate::window_menu::close_window(window, cx),
         }
@@ -1387,12 +1397,6 @@ impl Threadbear {
         if let Some(t) = self.threads.get(id) {
             let section = if t.is_archived() {
                 Some("archived")
-            } else if t.is_coordinator() {
-                let asleep = match t.wait_state() {
-                    Some(state) => threadbear_core::inbox::wait_section(state) == "hibernating",
-                    None => t.snoozed(crate::now_ms()) && !t.waiting_on_work(),
-                };
-                asleep.then_some("hibernating")
             } else if t.is_starred() {
                 None
             } else if t.snoozed(crate::now_ms()) && t.waiting_on_work() {
@@ -1449,6 +1453,10 @@ impl Threadbear {
     /// The Scheduled, Projects and Librarian buttons open their page in the
     /// main panel too (`showSchedules`); picking a thread puts the thread back.
     pub(crate) fn set_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        if mode == SidebarMode::Scheduled {
+            self.scheduled.watch_thread = None;
+            self.scheduled.detail = None;
+        }
         let home = mode != SidebarMode::Inbox;
         // A page of the activity bar's takes a project's page's place
         // (`showProjects`); the Inbox leaves it where it is.
@@ -1614,20 +1622,13 @@ impl Threadbear {
             match &place.project_subview {
                 crate::projects::ProjectSubView::Tasks(Some(list)) => {
                     self.tasks.list_filter.insert(pid.clone(), list.clone());
-                    self.coordinators.tab = crate::coordinators::Tab::Tasks;
                 }
                 crate::projects::ProjectSubView::Tasks(None) => {
                     self.tasks.list_filter.remove(pid);
-                    self.coordinators.tab = crate::coordinators::Tab::Tasks;
                 }
-                crate::projects::ProjectSubView::Threads => {
-                    self.coordinators.tab = crate::coordinators::Tab::Threads;
-                }
-                crate::projects::ProjectSubView::Home => {
-                    self.coordinators.tab = crate::coordinators::Tab::Conversation;
-                }
-                crate::projects::ProjectSubView::PullRequests
-                | crate::projects::ProjectSubView::Brief => {}
+                crate::projects::ProjectSubView::Threads
+                | crate::projects::ProjectSubView::Home
+                | crate::projects::ProjectSubView::PullRequests => {}
             }
             place.project_subview
         } else {
@@ -1658,7 +1659,6 @@ impl Threadbear {
                 crate::projects::ProjectSubView::Tasks(None) => {
                     format!("{} · Tasks", project.title)
                 }
-                crate::projects::ProjectSubView::Brief => format!("{} · Brief", project.title),
             });
         }
         // A page is named for itself; otherwise the thread, or the new-thread page.
@@ -1969,6 +1969,9 @@ impl Threadbear {
             desired.insert(chord.to_owned(), command);
         }
         for command in Command::ALL {
+            if *command == Command::NewTask && !self.task_workspace_on() {
+                continue;
+            }
             if let Some(key) = command.shortcut().and_then(|c| self.shortcuts.key(c)) {
                 desired.insert(key.chord(macos), *command);
             }
@@ -2175,12 +2178,17 @@ impl Threadbear {
             ),
             TopMenu::new(
                 "File",
-                vec![
-                    item("New Thread", Command::NewThread),
-                    item("New Tab", Command::NewTab),
-                    Separator,
-                    item("Close", Command::Close),
-                ],
+                std::iter::once(item("New Thread", Command::NewThread))
+                    .chain(
+                        self.task_workspace_on()
+                            .then(|| item("New Task", Command::NewTask)),
+                    )
+                    .chain([
+                        item("New Tab", Command::NewTab),
+                        Separator,
+                        item("Close", Command::Close),
+                    ])
+                    .collect(),
             ),
             // The text commands, as AppKit's standard Edit menu has them;
             // AppKit adds AutoFill, Start Dictation and Emoji & Symbols
@@ -2700,6 +2708,7 @@ impl Threadbear {
             SidebarMode::Scheduled => self.render_scheduled_list(cx),
             SidebarMode::Librarian => self.render_librarian_list(cx),
             SidebarMode::Recipes => self.render_recipes_list(cx),
+            SidebarMode::Tasks => self.render_task_filters(cx),
             SidebarMode::LivePages => self.render_live_pages_list(window, cx),
             SidebarMode::Projects => self.render_projects_list(cx),
         };
@@ -2762,6 +2771,7 @@ impl Threadbear {
             (_, Some(SidebarMode::Scheduled)) => self.render_scheduled_home(cx),
             (_, Some(SidebarMode::Librarian)) => self.render_librarian_home(cx),
             (_, Some(SidebarMode::Recipes)) => self.render_recipes_home(cx),
+            (_, Some(SidebarMode::Tasks)) => self.render_all_tasks(window, cx),
             (_, Some(SidebarMode::LivePages)) => self.render_live_pages_home(window, cx),
             (_, Some(_)) => self.render_projects_home(window, cx),
             // An archived session read-only in the thread's place (archive_search.rs).
@@ -2828,29 +2838,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if section == HIGHLIGHTS {
-            if let Some(project) = self.open_project().cloned() {
-                if let Some(coordinator) = self.coordinator_for_project(&project.id).cloned() {
-                    let previewing = self
-                        .side
-                        .read(cx)
-                        .previews
-                        .get(&coordinator.thread_id)
-                        .is_some_and(|preview| preview.from == section);
-                    if !previewing {
-                        self.side.update(cx, |side, _| {
-                            side.drawn.insert(section.to_owned(), "project".to_owned());
-                        });
-                        return self.render_coordinator_document(
-                            &project,
-                            &coordinator,
-                            window,
-                            cx,
-                        );
-                    }
-                }
-            }
-        }
         let side = self.side.clone();
         let view = self
             .side_views

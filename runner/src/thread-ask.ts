@@ -1,5 +1,5 @@
-// Asking for a thread (docs/protocol/threads.md, "Asking for a thread"),
-// behind the `askBox` experiment. The Open Anything box can be told what a
+// Asking for a thread (docs/protocol/threads.md, "Asking for a thread").
+// The Open Anything box can be told what a
 // thread is about in a sentence, for when its name won't come: Mike typed
 // `footage` on 10 Dec 2026, got eight other threads, and started a new
 // thread to ask where "Upload SF office takes to Bruce" was. `ask.threads`
@@ -15,7 +15,6 @@ import type { ModelFailure, ModelResult } from './models/index.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 import type { ThreadRecord } from './store.ts';
 
-export const ASK_EXPERIMENT = 'askBox';
 const FEATURE = 'ask';
 // What was typed, at most (the protocol's limit; longer is clipped).
 export const ASK_TEXT_MAX = 500;
@@ -35,7 +34,7 @@ const HIT_BRIEF_CHARS = 200;
 export type AskState = 'running' | 'open' | 'hibernating' | 'archived';
 
 // What a candidate is chosen and described from.
-export type AskRecord = Pick<ThreadRecord, 'id' | 'title' | 'cwd' | 'lastActivityAt' | 'preview' | 'keywords' | 'brief' | 'wasPrivate' | 'sample' | 'coordinatorHelperFor' | 'handoff' | 'moved'>;
+export type AskRecord = Pick<ThreadRecord, 'id' | 'title' | 'cwd' | 'lastActivityAt' | 'preview' | 'keywords' | 'brief' | 'wasPrivate' | 'sample' | 'handoff' | 'moved'>;
 export type AskThread = { rec: AskRecord; state: AskState };
 
 export type AskHit = { threadId: string; sure: boolean; brief?: string };
@@ -96,10 +95,10 @@ export function askScore(words: readonly string[], rec: Pick<AskRecord, 'title' 
 }
 
 // Never sent to a model: in a private folder now, or once (its brief and
-// search words came from what was said there), a sample thread, which is
-// made up, or a coordinator's helper, which search doesn't show either.
+// search words came from what was said there), or a sample thread, which
+// is made up.
 function mayList(rec: AskRecord, isPrivateFolder: (cwd: string) => boolean): boolean {
-  if (rec.wasPrivate || rec.sample || rec.coordinatorHelperFor) return false;
+  if (rec.wasPrivate || rec.sample) return false;
   return !isFolderPrivate(rec.cwd, isPrivateFolder) && !isFolderPrivate(rec.handoff?.fromCwd, isPrivateFolder) && !isFolderPrivate(rec.moved?.fromCwd, isPrivateFolder);
 }
 
@@ -209,11 +208,11 @@ export function parseAskAnswer(answer: string, candidates: readonly AskThread[])
   return out;
 }
 
-type Off = 'experiment' | 'no_model';
+// An older runner may also say 'experiment', from when this was one.
+type Off = 'no_model';
 type Failure = { ok: false; reason: ModelFailure; message: string };
 
 export type ThreadAskDeps = {
-  on: () => boolean;
   // This runner's own threads, deleted ones left out, with where each is now.
   threads: () => readonly AskThread[];
   models: {
@@ -245,7 +244,6 @@ export class ThreadAsk {
 
   /** ask.warm: the box is up, so the model's CLI starts now. Nothing is sent to it. */
   warm(): { off?: Off } {
-    if (!this.d.on()) return { off: 'experiment' };
     const res = this.d.models.warm({ system: ASK_SYSTEM });
     // Anything else that's wrong, the ask itself says.
     return !res.ok && noModel(res.reason) ? { off: 'no_model' } : {};
@@ -253,7 +251,6 @@ export class ThreadAsk {
 
   /** ask.threads: which of this runner's threads the words describe. */
   async threads(typed: string): Promise<{ hits: AskHit[]; off?: Off }> {
-    if (!this.d.on()) return { hits: [], off: 'experiment' };
     const text = typed.replace(/\s+/g, ' ').trim().slice(0, ASK_TEXT_MAX);
     if (!text) return { hits: [] };
     const now = this.d.now();

@@ -17,6 +17,14 @@ Then('the {string} heading says nothing', async function (this: ThreadbearWorld,
   await this.until(`${name} heading with no count`, (d) => section(d, name) && (section(d, name)?.count ?? null) === null);
 });
 
+Then('the Inbox heading matches the Threads badge', async function (this: ThreadbearWorld) {
+  await this.until('the Inbox total beside its title and on Threads', (d) => {
+    const inbox = section(d, 'Inbox');
+    const badge = d.rails?.activity.find((button) => button.title === 'Threads')?.badge;
+    return inbox && inbox.count === inbox.threads.length && inbox.count === badge;
+  });
+});
+
 // As a person would: the heading's button, whose tooltip says what it'll do.
 When('I click the {string} heading', async function (this: ThreadbearWorld, name: string) {
   const d = await this.app.dump();
@@ -46,6 +54,14 @@ When('I sort the Inbox oldest first', async function (this: ThreadbearWorld) {
 
 Then('the Inbox is sorted oldest first', async function (this: ThreadbearWorld) {
   await this.until('the oldest-first sort', (d) => d.sidebar.sort === 'oldest');
+});
+
+When('I sort the Inbox by priority', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'sort', order: 'priority' });
+});
+
+Then('the Inbox is sorted by priority', async function (this: ThreadbearWorld) {
+  await this.until('the priority sort', (d) => d.sidebar.sort === 'priority');
 });
 
 // The sort button's menu through a real click on it ("Sort: Needs you

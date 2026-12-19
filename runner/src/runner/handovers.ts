@@ -9,7 +9,7 @@ import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { PersistedEvent, ThreadSummary } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
-import type { ThreadRecord } from '../store.ts';
+import { retiredHelper, type ThreadRecord } from '../store.ts';
 import type { Drain, ThreadState } from '../runner.ts';
 import { DRAIN_AGENT_MS, DRAIN_BACKGROUND_MS, DRAIN_CARD_WAIT_MS, DRAIN_CHECK_MS, DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from './timings.ts';
 import { newRuntime } from './runtime.ts';
@@ -98,6 +98,7 @@ export const handoversPart = {
     this.netTimer?.cancel();
     this.netTimer = undefined;
     for (const st of this.threads.values()) {
+      st.rt.eventTimer?.cancel();
       st.rt.ciTimer?.cancel();
       st.rt.ciTimer = undefined;
     }
@@ -365,6 +366,8 @@ export const handoversPart = {
       this.log.warn('a handed-over thread is gone', { threadId });
       return undefined;
     }
+    // As at start: left on disk, not loaded.
+    if (retiredHelper(rec)) return undefined;
     // Neutralised like the ones loaded at start (real-copy.ts).
     const copy = realCopy(this.store.home);
     if (copy) this.store.save(neutraliseCopied(rec, copy.work));
@@ -415,6 +418,7 @@ export const handoversPart = {
     this.armSnoozeTimer();
     this.armRoomTimer();
     this.armNetTimer(true);
+    this.resumeEventWatch(st);
     this.resumeRunsWait(st);
     // Waiting on a thread here for something in particular: that thread's
     // look since may have come while this wait was over there, unseen.

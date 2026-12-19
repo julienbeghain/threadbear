@@ -28,7 +28,7 @@ function fakeClock(start = Date.parse('2026-11-20T01:30:00Z')) {
 }
 
 // A watcher over a fake host, mailbox and model.
-function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; mark?: MailWatchDeps['mark']; log?: Logger; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean; passes?: boolean; pins?: MailWatchDeps['pins']; userHome?: string } = {}) {
+function watcher(opts: { matchWatchEmail?: (email: Email, text: string) => { id: string; title: string }[]; emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; mark?: MailWatchDeps['mark']; log?: Logger; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean; passes?: boolean; pins?: MailWatchDeps['pins']; userHome?: string } = {}) {
   const home = opts.home ?? tmpDir();
   const userHome = opts.userHome ?? tmpDir();
   // Tests that pass their own clock (the doorbell's) never call set.
@@ -71,6 +71,7 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
       return a === undefined ? { ok: false, reason: 'off', message: 'no model' } : { ok: true, value: a, model: 'haiku' };
     },
     host: {
+      matchWatchEmail: opts.matchWatchEmail,
       mailThreads: () => threads,
       wakeForMail: (id, text) => (woke.push({ id, text }), true),
       holdMail: (id, text) => (held.push({ id, text }), true),
@@ -103,6 +104,23 @@ test('mailWatch: the command prints a list of emails, and junk entries are dropp
   assert.deepEqual(parseEmails(JSON.stringify({ emails: [PETER] })).map((e) => e.id), ['g:1a1f:2']);
   assert.deepEqual(parseEmails(''), []);
   assert.throws(() => parseEmails('{"nope": 1}'));
+});
+
+test('mailWatch: an explicit event match is marked once and never sorted or passed again', async () => {
+  const seen: string[] = [];
+  const t = watcher({
+    emails: [[PETER], [PETER]],
+    matchWatchEmail: (mail, text) => {
+      assert.ok(text.startsWith(UNTRUSTED));
+      seen.push(mail.id);
+      return [{ id: PARKED.id, title: PARKED.title }];
+    },
+  });
+  assert.equal((await t.w.look())?.woke, 1);
+  assert.equal((await t.w.look())?.woke, 0);
+  assert.deepEqual(seen, [PETER.id]);
+  assert.deepEqual(t.state().seen, seen);
+  assert.deepEqual(t.calls, []);
 });
 
 test('mailWatch: an email a hibernating thread waits on wakes it, with the email', async () => {
@@ -1428,7 +1446,7 @@ test("mailWatch runner: switching access is told to its agent with Mike's next m
   h.runner.send(id, 'Try the ssh again', [], { notOwner: true });
   await until(() => sentTexts(h, id).some((t) => t.includes('Try the ssh again')), 'the next message');
   const told = sentTexts(h, id).find((t) => t.includes('Try the ssh again'))!;
-  assert.match(told, /\[Threadbear note: the user switched this thread to Full access since your last message\. Nothing asks first and the sandbox comes off/);
+  assert.match(told, /\[Threadbear note: the user switched this thread to Full access since your last message\. Nothing asks first now, so something blocked or refused before may work now/);
   finish(h, id);
   await until(() => h.runner.get(id).status === 'idle', 'idle again');
   h.runner.update({ threadId: id, permissionMode: 'ask', byAgent: true });
@@ -1923,7 +1941,7 @@ test('mailWatch runner: with the hold off, a turn that read an email passes noth
   await until(() => h.runner.get(id).status === 'idle', 'idle');
   assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Apple', {}), true);
   await until(() => sentTexts(h, id).some((t) => t.includes('From: Apple')), 'the email sent');
-  // What its reports, waits and reviews read as held (turnOutside, coordinators.ts).
+  // What its reports, waits and reviews read as held (turnOutside).
   const st = h.runner['threads'].get(id)!;
   assert.ok(st.rt.turn, 'the email turn runs');
   assert.equal(st.rt.turn.hadOutside, undefined);

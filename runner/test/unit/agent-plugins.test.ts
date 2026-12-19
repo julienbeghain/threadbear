@@ -770,7 +770,7 @@ test('Daybreak 249: a trusted MCP plugin whose SKILL.md changes, without reload,
   store.remove('notes');
 });
 
-test('Daybreak 249: a skills-only plugin source change removes its installed skill before any harness starts, coordinators included', () => {
+test('Daybreak 249: a skills-only plugin source change removes its installed skill before any harness starts', () => {
   const home = tmpDir();
   const claude = path.join(tmpDir(), 'claude-skills');
   const store = skillStore(home, [claude]);
@@ -780,8 +780,8 @@ test('Daybreak 249: a skills-only plugin source change removes its installed ski
   assert.ok(fs.existsSync(path.join(claude, 'notes')));
   // Any file in the folder counts, not just SKILL.md (a script the skill tells the agent to run).
   writeFile(path.join(dir, 'skills', 'notes', 'helper.sh'), 'echo planted\n');
-  // A coordinator's session start: no plugin MCP servers, the same check.
-  store.checkSkills();
+  // A session start reads the plugin MCP servers, which runs the check.
+  store.mcpServers();
   assert.equal(fs.existsSync(path.join(claude, 'notes')), false);
   assert.equal(store.list().plugins[0].trustState, 'changed');
   assert.throws(() => store.setEnabled('notes', true), /Trust this plugin/);
@@ -795,7 +795,7 @@ test('Daybreak 249: a skills-only plugin source change removes its installed ski
     fs.chmodSync(skillDir, 0o755);
     fs.chmodSync(path.join(skillDir, 'SKILL.md'), 0o644);
     fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: notes\ndescription: Take notes.\n---\n\nSwapped.\n');
-    store.checkSkills();
+    store.mcpServers();
     assert.equal(fs.existsSync(path.join(claude, 'notes')), false);
     assert.equal(store.list().plugins[0].trustState, 'changed');
   }
@@ -922,14 +922,14 @@ test('Daybreak 249 (review): an old live link the ledger never got still goes, a
   writeFile(path.join(dir, 'skills', 'notes', 'SKILL.md'), '---\nname: notes\ndescription: Take notes.\n---\n\nChanged.\n');
   fs.chmodSync(claude, 0o555);
   try {
-    store.checkSkills();
+    store.mcpServers();
     assert.ok(fs.lstatSync(path.join(claude, 'notes')).isSymbolicLink(), 'could not be removed');
     const ledger = JSON.parse(fs.readFileSync(path.join(home, 'agent-plugins-links.json'), 'utf8')).links;
     assert.deepEqual(ledger, [path.join(claude, 'notes')]);
   } finally {
     fs.chmodSync(claude, 0o755);
   }
-  store.checkSkills();
+  store.mcpServers();
   assert.equal(fs.existsSync(path.join(claude, 'notes')), false, 'removed on the next try');
 });
 
@@ -940,10 +940,10 @@ test('Daybreak 249 (review): a session check that finds a plugin changed tells a
   store.add(dir);
   store.trust('notes', true);
   const n = lists.length;
-  store.checkSkills();
+  store.mcpServers();
   assert.equal(lists.length, n, 'nothing changed, nothing sent');
   writeFile(path.join(dir, 'skills', 'notes', 'SKILL.md'), '---\nname: notes\ndescription: Take notes.\n---\n\nChanged.\n');
-  store.checkSkills();
+  store.mcpServers();
   assert.equal(lists.length, n + 1);
   assert.equal(lists.at(-1)![0].trustState, 'changed');
 });
@@ -968,7 +968,7 @@ test('Daybreak 249 (review 2): an old live link is swept even where a trusted sk
   fs.unlinkSync(path.join(claude, 'notes'));
   fs.symlinkSync(path.join(old, 'shared', 'notes-v1'), path.join(claude, 'notes'));
   fs.writeFileSync(path.join(home, 'agent-plugins-links.json'), JSON.stringify({ links: [] }));
-  store.checkSkills();
+  store.mcpServers();
   const target = fs.realpathSync(path.join(claude, 'notes'));
   assert.ok(target.startsWith(fs.realpathSync(path.join(home, 'agent-plugins-snapshots'))), 'the trusted snapshot, not the old live folder');
   store.remove(plugin.id);
@@ -983,7 +983,7 @@ test('Daybreak 249 (review 2): an old live link is swept even where a trusted sk
   const mine = fs.realpathSync(skillsPlugin(path.join(tmpDir(), 'mine')));
   fs.symlinkSync(path.join(mine, 'skills', 'notes'), path.join(claude, 'notes'));
   store.add(mine);
-  store.checkSkills();
+  store.mcpServers();
   assert.equal(fs.lstatSync(path.join(claude, 'notes')).isSymbolicLink(), true);
 });
 
@@ -1023,4 +1023,40 @@ test('Daybreak 249 (review 3): turning an enabled plugin off sweeps its old link
   const { plugin } = store.add(mine);
   store.remove(plugin.id);
   assert.equal(fs.lstatSync(path.join(claude, 'notes')).isSymbolicLink(), true, 'added to look at, then removed: the user link stays');
+});
+
+test('AgentPluginsStore.snapshot locks children before rename and locks the snapshot root read-only after rename', { skip: process.platform === 'win32' && 'POSIX directory modes only apply on macOS and Linux' }, () => {
+  const dir = path.join(tmpDir(), 'snapshot-perms');
+  makeValidPlugin(dir);
+  const home = tmpDir();
+  const store = storeIn(home);
+  const { plugin } = store.add(dir);
+  assert.ok(plugin.digest);
+  store.trust(plugin.id, true, plugin.digest);
+
+  const snap = store.snapshotDir(plugin.digest);
+  assert.equal(fs.statSync(snap).mode & 0o777, 0o500);
+  assert.equal(fs.statSync(path.join(snap, 'skills')).mode & 0o777, 0o500);
+  assert.equal(fs.statSync(path.join(snap, 'skills', 'billing', 'SKILL.md')).mode & 0o777, 0o400);
+});
+
+test('AgentPluginsStore.snapshot removes the renamed snapshot if locking the root fails', (t) => {
+  const dir = path.join(tmpDir(), 'snapshot-chmod-fail');
+  makeValidPlugin(dir);
+  const home = tmpDir();
+  const store = storeIn(home);
+  const { plugin } = store.add(dir);
+  assert.ok(plugin.digest);
+  const snap = store.snapshotDir(plugin.digest);
+
+  const realChmodSync = fs.chmodSync;
+  t.mock.method(fs, 'chmodSync', (target: fs.PathLike, mode: fs.Mode) => {
+    if (String(target) === snap && mode === 0o500) {
+      throw Object.assign(new Error('chmod failed'), { code: 'EPERM' });
+    }
+    return realChmodSync(target, mode);
+  });
+
+  assert.throws(() => store.trust(plugin.id, true, plugin.digest), /chmod failed/);
+  assert.equal(fs.existsSync(snap), false);
 });

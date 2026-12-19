@@ -13,11 +13,14 @@
 // folder: once you've said yes, its patches load as they are, and the
 // versions your edits, a Full access agent's or a pull bring load too,
 // without asking again (patch-repos.ts). What keeps that safe is that
-// nothing below Full access can write a `.threadbear` folder: an agent's
-// edit tools are refused there and Claude's sandbox denies its shell the
-// same (code-writes.ts, inPatchFolder), and where that can't hold
-// (patch-exposure.ts), a folder changed while it couldn't waits for you
-// again ("changed"), as does a worktree moved in from another Mac.
+// an agent's edit tools below Full access are refused there (code-writes.ts,
+// inPatchFolder), and in Auto Claude's classifier is told not to write one.
+// Where more could (patch-exposure.ts), a folder changed while it could
+// waits for you again ("changed"), as does a worktree moved in from
+// another Mac. A Claude shell below Full on a Mac isn't one of those
+// windows: since Threadbear stopped sending Claude a sandbox (Mike, 17 Dec
+// 2026) it can write one unnoticed, part of the same-user gap SECURITY.md
+// accepts.
 //
 // A patch may import only files inside its own `.threadbear/` folder and
 // Node's built-ins (patch-imports.ts), as anything else is a file any
@@ -80,7 +83,9 @@ export type TrustVerdict =
 // words. 'unchecked': the hash can't cover what would run (`problem`), so
 // nothing can trust it as it stands.
 export type ClaudeVerdict =
-  | { trusted: true }
+  // `runs`: they run something by themselves (ClaudeCommands.runs), so they
+  // load only on Full access (Daybreak 253).
+  | { trusted: true; runs?: true }
   // `read`: each file the hash was made from, by the hash of the bytes read.
   | { trusted: false; reason: 'new' | 'changed'; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[] }
   | { trusted: false; reason: 'unchecked'; problem: string; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[]; silent?: true };
@@ -932,8 +937,8 @@ export class PatchTrust implements PatchTrustStore {
 
   async lookClaudeKinds(cwd: string, grants: boolean[], lane: Lane = 'background'): Promise<ClaudeLook[]> {
     this.load();
-    // Trusted whatever it holds: nothing to look at.
-    if (this.alwaysFor(folderKeyOfDir(cwd), cwd)) return grants.map((g) => ({ cwd, grants: g, found: undefined, skipped: true }));
+    // Trusted whatever it holds, it's still looked at: whether it runs
+    // something, which loads only on Full (checkClaude, Daybreak 253).
     const found = this.offThread ? await this.offThread.claudeCommands(cwd, this.claudeHome ?? os.homedir(), grants, lane) : claudeCommandsKinds(cwd, this.claudeHome, grants);
     return grants.map((g, i) => ({ cwd, grants: g, found: found[i] }));
   }
@@ -969,8 +974,10 @@ export class PatchTrust implements PatchTrustStore {
   checkClaude(cwd: string, opts: ClaudeOptions = {}, look?: ClaudeLook): ClaudeVerdict {
     this.load();
     const key = folderKeyOfDir(cwd);
-    if (this.alwaysFor(key, cwd)) return { trusted: true };
     const found = look && !look.skipped && look.cwd === cwd && look.grants === (opts.grants === true) ? look.found : claudeCommands(cwd, this.claudeHome, opts);
+    // Whatever it holds is trusted, but what runs by itself still loads
+    // only on Full (Daybreak 253's verify-fix), as anywhere else.
+    if (this.alwaysFor(key, cwd)) return { trusted: true, ...(found && (found.runs || found.incomplete) ? { runs: true as const } : {}) };
     if (!found) return { trusted: true };
     const known = (this.folders.get(key) ?? []).filter((h) => h.startsWith(CLAUDE_PREFIX));
     const base = { hash: found.hash, files: found.files, named: found.named, read: found.read, ...(found.grants ? { grants: found.grants } : {}) };
@@ -984,7 +991,7 @@ export class PatchTrust implements PatchTrustStore {
       // been trusted for the permission rules in them, so an edit can't
       // carry those on (trustClaudeEdit).
       for (const [f, sha] of Object.entries(found.read)) this.approve(claudeScope(opts) + f, sha);
-      return { trusted: true };
+      return { trusted: true, ...(found.runs ? { runs: true as const } : {}) };
     }
     return { trusted: false, reason: known.length ? 'changed' : 'new', ...base };
   }
@@ -1595,7 +1602,7 @@ function scriptsOf(entry: PatchHash): Script[] {
 
 // The `.threadbear` folder a patch file is in, by real path, or why it
 // can't be loaded: the folder and its `patches` must be named exactly so on
-// disk (a `.Threadbear` the sandbox's deny wouldn't match), not be a link
+// disk (a `.Threadbear` the edit guard's match on the name could miss), not be a link
 // to a folder named otherwise, and the patch file must really be inside
 // it, as one file with no other name (a hard link) anywhere.
 export function patchFolderOf(file: string): { dir: string } | { problem: string } {
@@ -2209,9 +2216,10 @@ function ownFolder(named: string, dir: string): boolean {
 }
 
 // Whether `p`'s last name is spelt on disk exactly so, case included: on a
-// Mac or Windows disk `.THREADBEAR` is found by `.threadbear`, but the
-// sandbox's write deny matches the name as spelt, so a folder spelt
-// another way is one an agent below Full access could have made.
+// Mac or Windows disk `.THREADBEAR` is found by `.threadbear`, and a
+// folder spelt another way is one a check on the name as spelt (a
+// sandbox's write deny, once) could have let an agent below Full access
+// make.
 function spelledOnDisk(p: string): boolean {
   try {
     return fs.readdirSync(path.dirname(p)).includes(path.basename(p));

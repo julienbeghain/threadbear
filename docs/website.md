@@ -61,14 +61,24 @@ Built 28 Oct 2026 (thread 66935d23).
 - It's a client of the phone's API (`convex/phone.ts`, docs/convex-backend.md
   section 6) and nothing else, so it sees exactly what the phone sees: the
   text messages and one line per tool call, with no tool output, and only
-  the images an agent showed Mike or a shared thread's. Everything
-  it does is a `commands` row the runner applies.
+  the images an agent showed Mike or a shared thread's. Thread actions
+  go through a `commands` row the runner applies.
 - Hosted by `@convex-dev/static-hosting` on the same Convex deployment.
   Since 3 Nov the app owns HTTP routing (`convex/http.ts`) rather than
   mounting the component's routes at `/`: `registerStaticRoutes` serves
   the site, and one route of our own, `/s/`, serves a shared thread's
   page (below). Unknown paths fall back to `index.html`, so `/t/<id>`
   works cold.
+- When a runner opts in to the Tasks experiment (API 141), the signed-in
+  rail adds **Tasks** at `/tasks`. It lists that runner's work as the Mac's
+  Tasks page does (`web/src/task-view.ts`, a port of
+  `desktop/core/src/task_view.rs`): newest added first, done and dropped
+  hidden, subtasks folded under their parent with a count. Three menus
+  beside the add box sort it, group it and pick what shows, kept in the
+  browser's storage. Filter by project or tag, save a task
+  to Backlog with optional projects and tags, or select a row for its
+  history and comments. These go directly to Convex even if the runner
+  is asleep. Saving or commenting leaves threads alone.
 - The Mac app's thread `...` menu has **Open on the web**. It takes the site
   from `runner.status`'s `sync.site` (configured in runner.json), falling
   back to `sync.url` (`.convex.cloud` → `.convex.site`), so
@@ -156,9 +166,12 @@ Daybreak 233). Only writes that go through count. The rates are counted in
 the component's `writeLimits` table, pruned hourly. Convex's cloud edge sets
 `X-Forwarded-For` to the caller's address itself, so a visitor can't make up
 sources; an IPv6 caller counts by its /56, and a source also has a limit
-across all pages. A self-hosted backend needs a proxy in front that does the
-same: without one a client's header passes through, and with no forwarded
-address at all every visitor counts as one source.
+across all pages. Self-hosted deployments count all visitors as one source
+by default. Set `ARTIFACT_TRUST_PROXY=1` only if every request passes
+through a proxy that replaces `X-Forwarded-For` with the caller's address.
+A missing address always counts against the shared limit. This also
+applies to signed-in page loads and access requests. Visitors sharing
+an address share one pending request per private page.
 
 ## Sharing
 
@@ -322,6 +335,8 @@ TXT records shown there, then wait for verification and test HTTPS before
 changing any links. Override `CONVEX_SITE_URL` on that page and set `sync.site`
 in each runner's runner.json to `https://<your-domain>`. Runners read that
 configuration at startup. `npm run web:sign-in` uses `sync.site` too.
+Push registration still uses the deployment's original `.convex.site`
+address, which Threadbear gets from `CONVEX_CLOUD_URL` on Convex Cloud.
 
 The iPhone and Android apps get the website address from `phone:me.site`,
 which reads `CONVEX_SITE_URL`. Their Convex API address, and each runner's

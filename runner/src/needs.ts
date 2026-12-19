@@ -85,8 +85,6 @@ export function needsFromTool(input: unknown): Needs | undefined {
     const action = clipText(r.action, MAX_ACTION) ?? clipText(r.question, MAX_ACTION);
     if (!action) continue;
     const ask: Ask = { action };
-    const taskId = str(r.taskId, 100);
-    if (taskId) ask.taskId = taskId;
     const where = str(r.where, MAX_SHORT);
     if (where) ask.where = where;
     const reply = str(r.reply, MAX_SHORT);
@@ -847,6 +845,21 @@ const NOT_TO_PRESS = /\b(?:delet(?:e|es|ed|ing|ion)|remov(?:e|es|ed|ing)|erase|w
 // Curly apostrophes as typed on a phone or by some models, markdown links as
 // their words, and bold or italics, so they don't hide the words.
 const plain = (s: string) => s.replace(/[‘’]/g, "'").replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim();
+
+// Only direct go-aheads. A step or a request for information can take
+// free text ("Send me the URL?", "Can I get your address?").
+export const APPROVAL_CHOICES_REQUIRED = 'Not ended: this approval needs choices.';
+const ASKS_PERMISSION = /^(?:shall i|should i|want me to|do you want me to|would you like me to|ok(?:ay)? (?:to|if))\b/i;
+const APPROVAL_ACTION = /^(?:(?:(?:can|may) i|ready to|is it ok(?:ay)? to) )?(?:merge|land|deploy|publish|release|send(?! (?:me|over|(?:a |the )?(?:screenshot|photo|recording|log|file))\b)|post(?! .*\bhere\b)|push|ship|install|run(?! .*\bpaste\b)|spend|buy|pay|delete|approve|go ahead|proceed)\b/i;
+export function isMissingApprovalChoices(ask: Ask): boolean {
+  if ((ask.options?.length ?? 0) >= 2) return false;
+  const source = plain(ask.action + ' ' + (ask.why ?? ''));
+  const end = source.indexOf('?');
+  if (end < 0) return false;
+  const question = source.slice(0, end).split(/(?<=[.!])\s+/).at(-1) ?? '';
+  return ASKS_PERMISSION.test(question) || APPROVAL_ACTION.test(question);
+}
+
 export function handsOverAStep(asks: Ask[]): boolean {
   // An ask that opens a review is a pick; the card's other asks still count.
   const steps = asks.filter((a) => !a.links?.some((l) => l.url.startsWith('review:')) && !NOT_TO_PRESS.test(plain([a.action, a.why, ...(a.optionNotes ?? [])].join(' '))));
@@ -978,17 +991,6 @@ export function unansweredItems(events: PersistedEvent[], now: string[] = []): s
   }
   for (const t of now) open.delete(plainKey(t));
   return [...open.values()].map((i) => i.text).slice(-MAX_OPEN_ITEMS);
-}
-
-const REVIEW_NUDGE = 'Not ended: a helper finished and its task is still in review:';
-export function reviewNudge(tasks: { title: string }[]): string {
-  return `${REVIEW_NUDGE} ${tasks.map((task) => JSON.stringify(task.title)).join(', ')}. Check the result against doneWhen. If the user needs to decide or do something, put it to them now with options and a recommendation. Offer to get it ready or do it for them where your charter allows. If the work needs their sign-off, leave it ready to close. If it should stay in review, call end_turn again. This note comes once per helper run.`;
-}
-
-// Only the card's defer control is reserved. "Wait" and "Not yet" can
-// be answers to the project's decision.
-export function putsOff(answer: string): boolean {
-  return /^not now[.!?]?$/i.test(answer.trim().replace(/\s+/g, ' '));
 }
 
 // Whether this turn has had the note (connectors.ts, nudgedThisTurn, is the same).
