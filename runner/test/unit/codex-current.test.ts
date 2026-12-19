@@ -46,7 +46,7 @@ test('elsewhere current stays a link Codex starts through', { skip: process.plat
     assert.equal(fs.readlinkSync(path.join(dir, 'current')), '0.1.0');
     assert.equal(c.currentLink, path.join(dir, 'current'));
     assert.equal(c.currentVersion(), '0.1.0');
-    fs.rmSync(path.join(dir, 'current'));
+    fs.unlinkSync(path.join(dir, 'current'));
     fs.symlinkSync(path.join(dir, 'elsewhere', '0.1.0'), path.join(dir, 'current'));
     assert.equal(c.currentVersion(), undefined, 'an outside pointer cannot borrow a valid local cache stamp');
   } finally {
